@@ -35,7 +35,7 @@ volatile bool g_viperFacingRight = true;   // true = player 1 side (left)
 volatile bool g_viperBurnout     = false;
 volatile bool g_sagatMode        = false;   // built-in Sagat macro set active (LEDs light yellow)
 volatile bool g_sagatBurnout     = false;   // Sagat burnout (orange LEDs, X = Level 1)
-volatile int  g_profilePic       = 0;       // screen picture: 0 Sagat, 1 Arjin, 2 Manon, 3 Viper (stored splash), 4 Luke, 5 Lily, 6 Cammy, 7 Aki, 8 Chun-Li, 9 Ingrid, 10 Kimberly, 11 Jamie
+volatile int  g_profilePic       = 0;       // screen picture: 0 Sagat, 1 Arjin, 2 Manon, 3 Viper (stored splash), 4 Luke, 5 Lily, 6 Cammy, 7 Aki, 8 Chun-Li, 9 Ingrid, 10 Kimberly, 11 Jamie, 12 Bane, 13 Mai
 volatile uint32_t g_ledBase      = 0xFFEB8C; // built-in profile LED colour (0xRRGGBB)
 volatile uint32_t g_ledBurn      = 0xFF7800; // ... and its burnout colour
 volatile bool g_ledRainbow       = false;    // Kimberly: fixed rainbow (a little dimmer) instead of g_ledBase
@@ -191,8 +191,9 @@ namespace {
     bool jamieActive = false;       // Jamie profile (Cammy's engine; its free button does the command grab / qcf kick)
     bool baneActive = false;        // Bane (Injustice page): anti-air gear LP / MP, LT+RT, Venom Boost on MK, X = LB
     bool kimActive = false;         // Kimberly profile (anti-air gear, air qcf punch / qcb kick; all six macros run by kimProcess)
+    bool maiActive = false;         // Mai profile (kick DP gear + LP air throw, air qcb LP dive 33f, qcbqcb/qcfqcf punch supers, kick OD DP)
     MacroOptions g_pinkOpts;        // Manon
-    MacroOptions g_cammyOpts;       // Cammy, Jamie
+    MacroOptions g_cammyOpts;       // Cammy, Jamie, Mai
     MacroOptions g_gearOnlyOpts;    // Lily, Arjin: Sagat gear on Macro 1/2, Macro 3-6 run by the engine
     MacroOptions g_engineOpts;      // Aki, Chun-Li, Ingrid, Kimberly: all six macros run by the engine
     void buildEngineOptions() {
@@ -282,7 +283,7 @@ namespace {
     }
     // The pin 20 + Macro 1 (next) / Macro 2 (previous) cycle, in order. Page 1 = Street Fighter,
     // page 2 (pin 20 + Macro 1 + Macro 2) = Injustice.
-    enum { P_SAGAT, P_LUKE, P_CAMMY, P_JAMIE, P_AKI, P_CHUN, P_INGRID, P_KIM, P_LILY, P_ARJIN, P_MANON, P_VIPER,
+    enum { P_SAGAT, P_LUKE, P_CAMMY, P_JAMIE, P_AKI, P_CHUN, P_INGRID, P_KIM, P_LILY, P_ARJIN, P_MANON, P_MAI, P_VIPER,
            P_BANE, P_COUNT };
     constexpr int PAGE2_START = P_BANE;
     struct Profile { MacroOptions* opts; int pic; uint32_t ledBase, ledBurn; };   // opts nullptr = stored config
@@ -298,6 +299,7 @@ namespace {
         {&g_gearOnlyOpts, 5,  0x0ABAB5, 0x005F5A},   // Lily: tiffany
         {&g_gearOnlyOpts, 1,  0xFFEB8C, 0xFF7800},   // Arjin: like Sagat
         {&g_pinkOpts,     2,  0xFF3CA0, 0x9600FF},   // Manon: pink / purple
+        {&g_cammyOpts,    13, 0xFF5A78, 0x808080},   // Mai: coral (orange-pink) / grey
         {nullptr,         3,  0xFFEB8C, 0xFF7800},   // Viper (stored config, its own LED code)
         {&g_baneOpts,     12, 0x00AA00, 0x00AA00},   // Bane: dim green (as dim as Viper's red)
     };
@@ -317,6 +319,7 @@ namespace {
         lilyActive   = (p == P_LILY);
         arjinActive  = (p == P_ARJIN);
         pinkActive   = (p == P_MANON);
+        maiActive    = (p == P_MAI);
         baneActive   = (p == P_BANE);
         g_profilePic = PROFILES[p].pic;
         g_ledBase = PROFILES[p].ledBase; g_ledBurn = PROFILES[p].ledBurn; g_ledRainbow = kimActive;
@@ -1625,6 +1628,13 @@ namespace {
             if (ad != cqfFwdH) cqfFwdAt = 0;
         }
     }
+    // Air-throw LP gear (Cammy & Mai): jump forward (↗ for Macro 1, ↖ for Macro 2) 2-3f, then grab (N + LP+LK) 2-5f
+    void seqAirThrow(bool right) {
+        aaSide(right);
+        vClear();
+        vPush((uint8_t)(RU | F_), 0, randomRange(F10(20), F10(30)));
+        vPush(N_, LP | LK, randomRange(F10(20), F10(50)));
+    }
     // Free button (Jamie only): LP / MP = command grab (+ LK), HP = OD command grab (LK+MK). Cammy: plain OD DP on both.
     bool cammyProcess(Gamepad* gp, uint64_t now, uint32_t m1, uint32_t m2, uint32_t m3, uint32_t m4, uint32_t m5, uint32_t m6, bool macroBusy) {
         Eng& e = eCammy;
@@ -1640,6 +1650,11 @@ namespace {
         // diagonal jump, then a kick within 25f: qcb away from the jump (↗ -> ↓ ↙ ←, ↖ -> ↓ ↘ →) + that kick
         if ((physRise & KICK_MASK) && e.jumped(now, 25)) return e.startAir(gp, now, physRise & KICK_MASK, -e.jumpDir);
         if (afbFire(phys)) {                        // pin 21: anti-fireball (Cammy qcb + punch, Jamie qcf + kick)
+            e.air = false;
+            return play(gp, now, e.prel);
+        }
+        if (!jamieActive && (e.rise & (m1 | m2)) && gearMask[0] == LP && !(phys & ATTACK_MASK)) {
+            seqAirThrow((e.rise & m1) != 0);
             e.air = false;
             return play(gp, now, e.prel);
         }
@@ -1668,6 +1683,33 @@ namespace {
         if (e.rise & (m3 | m4)) {
             // fixed on screen (not the side switch): Macro 3 = ↓ ↘ → ↓ ↘ →, Macro 4 = ↓ ↙ ← ↓ ↙ ← (+ LP / HP)
             seqSuperFixed((e.rise & m3) ? +1 : -1, coin() ? LP : HP);
+            armSpamFromSeq(e.rise & (m3 | m4), false);
+            e.air = false;
+            return play(gp, now, e.prel);
+        }
+        return false;
+    }
+    // ---------------- Mai: kick DP gear (default LK) + LP air-throw gear; diagonal jump then LP within 33f = qcb + LP;
+    // Macro 3 = qcb qcb + LP/HP, Macro 4 = qcf qcf + LP/HP (fixed on screen, repeats while held); Macro 5/6 = kick OD DP
+    Eng eMai;
+    bool maiProcess(Gamepad* gp, uint64_t now, uint32_t m1, uint32_t m2, uint32_t m3, uint32_t m4, bool macroBusy) {
+        Eng& e = eMai;
+        e.read(gp, m1 | m2 | m3 | m4, now, ENG_STICK | ENG_JUMP);
+        uint32_t phys = e.phys, physRise = e.physRise;
+        if (V.playing) {
+            if (e.run(gp, now)) return true;
+        }
+        if (macroBusy) return false;
+        // diagonal jump, then LP within 33f: qcb away from the jump (↗ -> ↓ ↙ ←, ↖ -> ↓ ↘ →) + LP
+        if ((physRise & LP) && e.jumped(now, 33)) return e.startAir(gp, now, LP, -e.jumpDir);
+        if ((e.rise & (m1 | m2)) && gearMask[0] == LP && !(phys & ATTACK_MASK)) {
+            seqAirThrow((e.rise & m1) != 0);
+            e.air = false;
+            return play(gp, now, e.prel);
+        }
+        if (e.rise & (m3 | m4)) {
+            // fixed on screen: Macro 3 = ↓ ↙ ← ↓ ↙ ← + LP/HP, Macro 4 = ↓ ↘ → ↓ ↘ → + LP/HP
+            seqSuperFixed((e.rise & m3) ? -1 : +1, coin() ? LP : HP);
             armSpamFromSeq(e.rise & (m3 | m4), false);
             e.air = false;
             return play(gp, now, e.prel);
@@ -2002,7 +2044,7 @@ namespace {
         if (g_sagatBurnout) {
             gp->state.buttons &= ~XBTN;           // X never reaches the game in burnout
             if (xRising && !macroBusy) {
-                seqSagatLevel1(pinkActive || arjinActive || cammyActive || akiActive || ingridActive || kimActive, lilyActive); startSeq(now, 0, 0);
+                seqSagatLevel1(pinkActive || arjinActive || cammyActive || maiActive || akiActive || ingridActive || kimActive, lilyActive); startSeq(now, 0, 0);
                 armSpamFromSeq(0, true);
                 if (runSeq(gp, now, toRel(gp->state.dpad))) return true;
             }
@@ -2365,13 +2407,14 @@ void InputMacro::preprocess()
             eChun.air = false; eChun.jumpAt = 0; chunGear = MK; chunHPAt = 0; chunHPFireAt = 0; chunMPAt = 0; chunHKAt = 0;
             akiHKAt = 0;
             eCammy.air = false; eCammy.jumpAt = 0; cammyFree = LP; chunFree = LK; freeOwnedPins = 0; afbSel = 1; afbPrev = false; afbRise = false;
+            eMai.air = false; eMai.jumpAt = 0;
             lilySpd = false; lilyOD = false;
             lukeHoldBtn = 0; lukeSuppress = 0; lukeTaken = false;
             g_sagatBurnout = false;
             chunGuard = JumpGuard(); lvl3Until = 0; manonHPAt = 0; arjinHKHold = false; arjinBlockUntil = 0; arjinPendUntil = 0; arjinPending = 0; arjinDownSwallow = false;
             cgrab = false; pinkHKHold = false; pinkHoldAfter = false;
             for (int i = 0; i < MAX_MACRO_LIMIT; i++) gearMask[i] = 0;
-            if (cammyActive) { gearMask[0] = LK; gearMask[1] = LK; }   // Cammy DP gear starts on LK
+            if (cammyActive || maiActive) { gearMask[0] = LK; gearMask[1] = LK; }   // Cammy / Mai DP gear starts on LK
             if (lilyActive)  { gearMask[0] = MP; gearMask[1] = MP; }   // Lily DP gear starts on MP
             inputMacroOptions = PROFILES[profileIdx].opts ? PROFILES[profileIdx].opts
                               : &Storage::getInstance().getAddonOptions().macroOptions;
@@ -2481,6 +2524,13 @@ void InputMacro::preprocess()
         }
         gamepad->state.buttons &= ~V.suppress;   // the kick you pressed stays hidden until released
     }
+    if (maiActive) {
+        if (maiProcess(gamepad, now, macroPinMasks[0], macroPinMasks[1], macroPinMasks[2], macroPinMasks[3], isMacroRunning)) {
+            prevMacroInputPressed = true;
+            return;
+        }
+        gamepad->state.buttons &= ~V.suppress;   // the LP dive kick stays hidden until released
+    }
     if (baneActive) {
         if (baneProcess(gamepad, now, isMacroRunning)) {
             prevMacroInputPressed = true;
@@ -2536,8 +2586,13 @@ void InputMacro::preprocess()
             isGearMacro(inputMacroOptions->macroList[pressedMacro]) &&
             !inputMacroOptions->macroList[pressedMacro].useMacroTriggerButton) {
         // attack held, then gear button: gear changes right away, for every gear macro
-        if (popcount32(attackHeld) == 1 && !(arjinActive && (attackHeld & KICK_MASK)) &&
-                !(cammyActive && (attackHeld & PUNCH_MASK) && !(!jamieActive && attackHeld == MP)) && !(baneActive && !(attackHeld & (LP | MP)))) {   // Arjin: punch gears only; Cammy / Jamie: kick gears only
+        bool gearOk = popcount32(attackHeld) == 1
+            && !(arjinActive && (attackHeld & KICK_MASK))
+            && !(jamieActive && (attackHeld & PUNCH_MASK))
+            && !(cammyActive && !jamieActive && attackHeld == HP)
+            && !(maiActive && (attackHeld & (MP | HP)))
+            && !(baneActive && !(attackHeld & (LP | MP)));
+        if (gearOk) {
             for (int i = 0; i < MAX_MACRO_LIMIT; i++)
                 if (isGearMacro(inputMacroOptions->macroList[i])) gearMask[i] = attackHeld;
         }
