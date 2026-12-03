@@ -35,7 +35,7 @@ volatile bool g_viperFacingRight = true;   // true = player 1 side (left)
 volatile bool g_viperBurnout     = false;
 volatile bool g_sagatMode        = false;   // built-in Sagat macro set active (LEDs light yellow)
 volatile bool g_sagatBurnout     = false;   // Sagat burnout (orange LEDs, X = Level 1)
-volatile int  g_profilePic       = 0;       // screen picture: 0 Sagat, 1 Arjin, 2 Manon, 3 Viper (stored splash), 4 Luke, 5 Lily, 6 Cammy, 7 Aki, 8 Chun-Li, 9 Ingrid, 10 Kimberly, 11 Jamie, 12 Bane, 13 Mai
+volatile int  g_profilePic       = 0;       // screen picture: 0 Sagat, 1 Alex, 2 Manon, 3 Viper (stored splash), 4 Luke, 5 Lily, 6 Cammy, 7 Aki, 8 Chun-Li, 9 Ingrid, 10 Kimberly, 11 Jamie, 12 Bane, 13 Mai
 volatile uint32_t g_ledBase      = 0xFFEB8C; // built-in profile LED colour (0xRRGGBB)
 volatile uint32_t g_ledBurn      = 0xFF7800; // ... and its burnout colour
 volatile bool g_ledRainbow       = false;    // Kimberly: fixed rainbow (a little dimmer) instead of g_ledBase
@@ -181,7 +181,7 @@ namespace {
     }
     bool sagatActive = false;       // a built-in profile (Sagat or pink) is active
     bool pinkActive = false;        // Manon profile
-    bool arjinActive = false;       // Arjin profile
+    bool alexActive = false;        // Alex profile (kick DP gear, stance ↓+PP -> M1/2 = MP, command grabs, qcfqcf/qcbqcb P supers)
     bool lukeActive = false;        // Luke profile (Sagat set + held punch after qcf/qcb)
     bool lilyActive = false;        // Lily profile (SPD on Macro 5/6, qcb/qcf supers)
     bool cammyActive = false;       // Cammy profile (Sagat gear, kick OD DP, air qcb kick after forward jump)
@@ -194,7 +194,7 @@ namespace {
     bool maiActive = false;         // Mai profile (kick DP gear + LP air throw, air qcb LP dive 33f, qcbqcb/qcfqcf punch supers, kick OD DP)
     MacroOptions g_pinkOpts;        // Manon
     MacroOptions g_cammyOpts;       // Cammy, Jamie, Mai
-    MacroOptions g_gearOnlyOpts;    // Lily, Arjin: Sagat gear on Macro 1/2, Macro 3-6 run by the engine
+    MacroOptions g_gearOnlyOpts;    // Lily, Alex: Sagat gear on Macro 1/2, Macro 3-6 run by the engine
     MacroOptions g_engineOpts;      // Aki, Chun-Li, Ingrid, Kimberly: all six macros run by the engine
     void buildEngineOptions() {
         g_engineOpts = g_sagatOpts;
@@ -283,7 +283,7 @@ namespace {
     }
     // The pin 20 + Macro 1 (next) / Macro 2 (previous) cycle, in order. Page 1 = Street Fighter,
     // page 2 (pin 20 + Macro 1 + Macro 2) = Injustice.
-    enum { P_SAGAT, P_LUKE, P_CAMMY, P_JAMIE, P_AKI, P_CHUN, P_INGRID, P_KIM, P_LILY, P_ARJIN, P_MANON, P_MAI, P_VIPER,
+    enum { P_SAGAT, P_LUKE, P_CAMMY, P_JAMIE, P_AKI, P_CHUN, P_INGRID, P_KIM, P_LILY, P_ALEX, P_MANON, P_MAI, P_VIPER,
            P_BANE, P_COUNT };
     constexpr int PAGE2_START = P_BANE;
     struct Profile { MacroOptions* opts; int pic; uint32_t ledBase, ledBurn; };   // opts nullptr = stored config
@@ -297,7 +297,7 @@ namespace {
         {&g_engineOpts,   9,  0xB57EDC, 0xE6D7FF},   // Ingrid: lavender / pale lavender
         {&g_engineOpts,   10, 0xFFEB8C, 0x808080},   // Kimberly: rainbow / grey
         {&g_gearOnlyOpts, 5,  0x0ABAB5, 0x005F5A},   // Lily: tiffany
-        {&g_gearOnlyOpts, 1,  0xFFEB8C, 0xFF7800},   // Arjin: like Sagat
+        {&g_gearOnlyOpts, 1,  0x00FF00, 0x004600},   // Alex: green / dark green
         {&g_pinkOpts,     2,  0xFF3CA0, 0x9600FF},   // Manon: pink / purple
         {&g_cammyOpts,    13, 0xFF5A78, 0x808080},   // Mai: coral (orange-pink) / grey
         {nullptr,         3,  0xFFEB8C, 0xFF7800},   // Viper (stored config, its own LED code)
@@ -317,7 +317,7 @@ namespace {
         ingridActive = (p == P_INGRID);
         kimActive    = (p == P_KIM);
         lilyActive   = (p == P_LILY);
-        arjinActive  = (p == P_ARJIN);
+        alexActive   = (p == P_ALEX);
         pinkActive   = (p == P_MANON);
         maiActive    = (p == P_MAI);
         baneActive   = (p == P_BANE);
@@ -1319,15 +1319,12 @@ namespace {
         vPush(DB, 0, ar());
         vPush(B_, punch, vBtn());
     }
-    // absolute stick history (for Manon's level 3 and Arjin's ↓↓HK)
+    // absolute stick history (for Manon's level 3)
     uint8_t  ahDir[16]; uint64_t ahT[16]; int ahHead = 0, ahCount = 0;
     uint8_t  prevAbs = 0xFF;
     uint64_t lvl3Until = 0;
     uint64_t manonHPAt = 0;                 // Manon: your last standing HP (X within 30f = Level 1)
-    bool arjinHKHold = false;
-    uint64_t arjinBlockUntil = 0, arjinPendUntil = 0, arjinHKStart = 0;
-    bool arjinDownSwallow = false, arjinDownPass = false;
-    uint32_t arjinPending = 0, arjinPendOut = 0;
+    bool     alexStance = false;            // Alex: ↓ + 2 punches enters stance; M1/2 plays MP and exits
     uint32_t prevPinkPhys = 0;
     void absPush(uint8_t d, uint64_t t) { ahHead = (ahHead + 1) & 15; ahDir[ahHead] = d; ahT[ahHead] = t; if (ahCount < 16) ahCount++; }
     bool absGet(int k, uint8_t& d, uint64_t& t) { if (k >= ahCount) return false; int i = (ahHead - k) & 15; d = ahDir[i]; t = ahT[i]; return true; }
@@ -1382,15 +1379,14 @@ namespace {
     bool pinkProcess(Gamepad* gp, uint64_t now, uint32_t m1, uint32_t m2, uint32_t m3, uint32_t m4,
                      uint32_t m5, uint32_t m6, bool macroBusy) {
         bool manon = pinkActive;
-        uint32_t mask = m3 | m4 | m5 | m6 | (manon ? (m1 | m2) : 0);
+        uint32_t mask = m1 | m2 | m3 | m4 | m5 | m6;
         uint32_t pins = (uint32_t)gp->debouncedGpio & mask;
         uint32_t rise = pins & ~prevPinkPins;
         prevPinkPins = pins;
         uint32_t phys = gp->state.buttons;
         uint32_t physRise = phys & ~prevPinkPhys;
         prevPinkPhys = phys;
-        uint8_t dpad = gp->state.dpad;
-        if (manon) dpad = cleanStick(gp);   // Manon: the stick as the game sees it
+        uint8_t dpad = cleanStick(gp);          // the stick as the game sees it (SOCD cleaned)
         if (dpad != prevAbs) { absPush(dpad, now); }
         bool downRise = (dpad & GAMEPAD_MASK_DOWN) && !(prevAbs != 0xFF && (prevAbs & GAMEPAD_MASK_DOWN));
         prevAbs = dpad;
@@ -1400,48 +1396,25 @@ namespace {
         if (manon && (physRise & (PUNCH_MASK | KICK_MASK)) && sawQuarterCircle(now)) lvl3Until = now + 30ULL * FRAME_US;
         // Manon: your HP standing or walking (no ↑ / ↓), not during a macro
         if (manon && (physRise & HP) && !V.playing && !(dpad & (GAMEPAD_MASK_UP | GAMEPAD_MASK_DOWN))) manonHPAt = now;
-        if (arjinActive) {                      // Arjin: your ↓ ↓ + HK keeps HK held until ↓ or a punch
-            // ↓ before frame 18 from the HK: ignored (not sent, does not stop the hold) until you let go of it
-            if (arjinHKHold) {
-                bool dn = (dpad & GAMEPAD_MASK_DOWN) != 0;
-                if (arjinDownPass && !dn) arjinDownPass = false;   // the ↓ of your motion passes until released
-                if (now < arjinHKStart + 18ULL * FRAME_US) { if (dn && !arjinDownPass) arjinDownSwallow = true; }
-                else if (downRise && !arjinDownSwallow) arjinHKHold = false;   // a fresh ↓ after 18f stops it
-                if (!dn) arjinDownSwallow = false;
-                if (arjinHKHold && arjinDownSwallow) gp->state.dpad &= ~GAMEPAD_MASK_DOWN;
-                if (arjinHKHold && rise) arjinHKHold = false;
-            } else if (arjinDownSwallow) {
-                if (dpad & GAMEPAD_MASK_DOWN) gp->state.dpad &= ~GAMEPAD_MASK_DOWN;
-                else arjinDownSwallow = false;
-            }
-            if (now < arjinBlockUntil) {        // punches ignored until frame 29 from the HK, then sent
-                arjinPending |= physRise & PUNCH_MASK;
-                gp->state.buttons &= ~PUNCH_MASK;
-                if (arjinHKHold) gp->state.buttons |= HK;
-            } else {
-                if (arjinPending) {             // frame 29: the punch you pressed comes out now
-                    arjinHKHold = false;
-                    arjinPendOut = arjinPending; arjinPending = 0;
-                    arjinPendUntil = now + 3ULL * FRAME_US;
-                }
-                if (now < arjinPendUntil) gp->state.buttons |= arjinPendOut;
-                if (arjinHKHold) {
-                    if (physRise & PUNCH_MASK) arjinHKHold = false;
-                    else gp->state.buttons |= HK;
-                } else if ((physRise & HK) && !V.playing && sawDownDown(now)) {
-                    arjinHKHold = true;
-                    arjinHKStart = now;
-                    arjinDownSwallow = false;
-                    arjinDownPass = (dpad & GAMEPAD_MASK_DOWN) != 0;
-                    arjinBlockUntil = now + 29ULL * FRAME_US;
-                    arjinPending = 0;
-                    gp->state.buttons &= ~PUNCH_MASK;
-                }
+        if (alexActive) {                       // Alex stance: ↓ + 2 punches enters; →+LP, MP, any kick, ↑, or LP+LK exits
+            bool downNow = (dpad & GAMEPAD_MASK_DOWN) != 0;
+            uint32_t heldP = phys & PUNCH_MASK;
+            bool entered = !alexStance && downNow && popcount32(heldP) >= 2 && ((physRise & PUNCH_MASK) || downRise);
+            if (entered) {
+                alexStance = true;
+            } else if (alexStance) {
+                bool exitStance = ((physRise & LP) && (prel & RF))
+                               || (physRise & MP)
+                               || (physRise & KICK_MASK)
+                               || (dpad & GAMEPAD_MASK_UP)
+                               || ((phys & (LP | LK)) == (LP | LK) && (physRise & (LP | LK)));
+                if (exitStance) alexStance = false;
             }
         }
         if (V.playing) {
             if (cgrab) {
-                if ((phys & HP) && !(V.suppress & HP)) { cgrabOD = true; V.suppress |= HP; }
+                uint32_t odP = alexActive ? (phys & PUNCH_MASK & ~V.suppress) : (phys & HP & ~V.suppress);
+                if (odP) { cgrabOD = true; V.suppress |= odP; }
                 if (cgrabOD && V.seqPos < V.seqLen - 1) V.seq[V.seqLen - 1].btn = LP | HP;   // OD window: until the last →
             }
             if (runSeq(gp, now, prel)) return true;
@@ -1461,6 +1434,15 @@ namespace {
             return play(gp, now, prel);
         }
         if (!rise || macroBusy) return false;
+        if (alexActive && (rise & (m1 | m2)) && alexStance && !(phys & ATTACK_MASK)) {
+            // Alex in stance: Macro 1 / 2 outputs MP and exits stance
+            alexStance = false;
+            aaSide((rise & m1) != 0);
+            vClear();
+            vPush(N_, MP, randomRange(F10(20), F10(50)));
+            cgrab = false;
+            return play(gp, now, prel);
+        }
         if (manon && (rise & (m1 | m2))) {
             uint32_t held = phys & ATTACK_MASK;
             if (held) {                         // attack held + gear button = choose the gear (no HK)
@@ -1474,7 +1456,7 @@ namespace {
             return play(gp, now, prel);
         }
         if (rise & (m3 | m4)) {                 // supers
-            if (arjinActive || now < lvl3Until) {
+            if (alexActive || now < lvl3Until) {
                 seqSuperFixed((rise & m3) ? +1 : -1, coin() ? LP : HP);   // fixed on screen: Macro 3 = qcf qcf, Macro 4 = qcb qcb
                 armSpamFromSeq(rise & (m3 | m4), false);
                 lvl3Until = 0;
@@ -1484,10 +1466,11 @@ namespace {
             return false;                       // Manon without the window: normal super macro
         }
         if (rise & (m5 | m6)) {
-            // Arjin: Macro 5 = LP, Macro 6 = HP. Manon: the other way round (Macro 5 = HP, Macro 6 = LP).
+            // Alex: Macro 5 = LP, Macro 6 = HP. Manon: the other way round (Macro 5 = HP, Macro 6 = LP).
             seqCommandGrab((((rise & m5) != 0) != manon) ? LP : HP, (prel & RF) && !(prel & RD));
-            cgrab = true; cgrabOD = (phys & HP) != 0;
-            if (cgrabOD) { V.suppress |= HP; V.seq[V.seqLen - 1].btn = LP | HP; }
+            uint32_t odHeld = alexActive ? (phys & PUNCH_MASK) : (phys & HP);
+            cgrab = true; cgrabOD = odHeld != 0;
+            if (cgrabOD) { V.suppress |= odHeld; V.seq[V.seqLen - 1].btn = LP | HP; }
             return play(gp, now, prel);
         }
         return false;
@@ -1811,7 +1794,7 @@ namespace {
                 uint32_t pinBtn = buttonMaskForAction(Storage::getInstance().getProfilePinMappings()[27].action);
                 if (now < p27ArrowEnd) gp->state.dpad = GAMEPAD_MASK_DOWN;
                 else gp->state.dpad &= ~dpadMaskForAction(Storage::getInstance().getProfilePinMappings()[27].action);
-                gp->state.buttons = (gp->state.buttons & ~(ATTACK_MASK | pinBtn)) | (arjinActive ? MP : HK);
+                gp->state.buttons = (gp->state.buttons & ~(ATTACK_MASK | pinBtn)) | HK;
                 return true;
             }
             p27Firing = false; p27Armed = false; p27At = 0;
@@ -2044,7 +2027,7 @@ namespace {
         if (g_sagatBurnout) {
             gp->state.buttons &= ~XBTN;           // X never reaches the game in burnout
             if (xRising && !macroBusy) {
-                seqSagatLevel1(pinkActive || arjinActive || cammyActive || maiActive || akiActive || ingridActive || kimActive, lilyActive); startSeq(now, 0, 0);
+                seqSagatLevel1(pinkActive || alexActive || cammyActive || maiActive || akiActive || ingridActive || kimActive, lilyActive); startSeq(now, 0, 0);
                 armSpamFromSeq(0, true);
                 if (runSeq(gp, now, toRel(gp->state.dpad))) return true;
             }
@@ -2411,10 +2394,10 @@ void InputMacro::preprocess()
             lilySpd = false; lilyOD = false;
             lukeHoldBtn = 0; lukeSuppress = 0; lukeTaken = false;
             g_sagatBurnout = false;
-            chunGuard = JumpGuard(); lvl3Until = 0; manonHPAt = 0; arjinHKHold = false; arjinBlockUntil = 0; arjinPendUntil = 0; arjinPending = 0; arjinDownSwallow = false;
+            chunGuard = JumpGuard(); lvl3Until = 0; manonHPAt = 0; alexStance = false;
             cgrab = false; pinkHKHold = false; pinkHoldAfter = false;
             for (int i = 0; i < MAX_MACRO_LIMIT; i++) gearMask[i] = 0;
-            if (cammyActive || maiActive) { gearMask[0] = LK; gearMask[1] = LK; }   // Cammy / Mai DP gear starts on LK
+            if (cammyActive || maiActive || alexActive) { gearMask[0] = LK; gearMask[1] = LK; }   // Cammy / Mai / Alex DP gear starts on LK
             if (lilyActive)  { gearMask[0] = MP; gearMask[1] = MP; }   // Lily DP gear starts on MP
             inputMacroOptions = PROFILES[profileIdx].opts ? PROFILES[profileIdx].opts
                               : &Storage::getInstance().getAddonOptions().macroOptions;
@@ -2487,7 +2470,7 @@ void InputMacro::preprocess()
             return;
         }
     }
-    if (pinkActive || arjinActive) {
+    if (pinkActive || alexActive) {
         if (pinkProcess(gamepad, now, macroPinMasks[0], macroPinMasks[1], macroPinMasks[2], macroPinMasks[3],
                         macroPinMasks[4], macroPinMasks[5], isMacroRunning)) {
             prevMacroInputPressed = true;
@@ -2587,7 +2570,7 @@ void InputMacro::preprocess()
             !inputMacroOptions->macroList[pressedMacro].useMacroTriggerButton) {
         // attack held, then gear button: gear changes right away, for every gear macro
         bool gearOk = popcount32(attackHeld) == 1
-            && !(arjinActive && (attackHeld & KICK_MASK))
+            && !(alexActive && (attackHeld & PUNCH_MASK))
             && !(jamieActive && (attackHeld & PUNCH_MASK))
             && !(cammyActive && !jamieActive && attackHeld == HP)
             && !(maiActive && (attackHeld & (MP | HP)))
