@@ -624,8 +624,8 @@ namespace {
         return true;
     }
 
-    // Did the player just input a forward DP motion (→ ↓ ↘ or → ↘ →)?
-    bool detectSeismoMotion(uint64_t now) {
+    // Did the player just input a DP motion (forward → ↓ ↘ or opposite ← ↓ ↙)?
+    bool detectSeismoMotionDir(uint64_t now, uint8_t fwd, uint8_t diag) {
         uint8_t c; uint64_t s, e;
         int k = 0;
         if (!histGet(0, c, s, e, now)) return false;
@@ -634,21 +634,22 @@ namespace {
             k = 1;
             if (!histGet(1, c, s, e, now)) return false;
         }
-        if (c != F_ && c != DF) return false;
-        // find an earlier ↓ or ↘
+        if (c != fwd && c != diag) return false;
+        // find an earlier ↓ or diag
         int j = k + 1; bool foundDown = false;
         for (; histGet(j, c, s, e, now); j++) {
             if (now - e > V_MOTION_US) return false;
-            if (c == D_ || c == DF) { foundDown = true; break; }
+            if (c == D_ || c == diag) { foundDown = true; break; }
         }
         if (!foundDown) return false;
-        // find an earlier →
+        // find an earlier fwd
         for (j = j + 1; histGet(j, c, s, e, now); j++) {
             if (now - e > V_MOTION_US) return false;
-            if (c == F_) return true;
+            if (c == fwd) return true;
         }
         return false;
     }
+    bool detectSeismoMotion(uint64_t now) { return detectSeismoMotionDir(now, F_, DF); }
 
     // Any down input very recently? (then HP is part of a special move, not a normal)
     bool recentDown(uint64_t now) {
@@ -711,12 +712,12 @@ namespace {
         vPush(N_, kick, F10(50));
         V.burnSeq = true;
     }
-    // Thunder knuckle (fwd=false: qcb + up-back) or OD burning kick (fwd=true: qcf + up-forward), follows side:
-    // ↓ 2f, diag 2f, horiz 3f, up-diag 3f, up-diag + btn 4f, ↑ + btn 2f, N + btn 5f
+    // Thunder knuckle (fwd=false: qcb + up-back, ↓ 2f) or OD burning kick (fwd=true: qcf + up-forward, ↓ 4f), follows side:
+    // ↓ 2f/4f, diag 2f, horiz 3f, up-diag 3f, up-diag + btn 4f, ↑ + btn 2f, N + btn 5f
     void seqThunderJump(uint32_t btn, bool fwd = false) {
         vClear();
         uint8_t dg = fwd ? DF : DB, hz = fwd ? F_ : B_, up = fwd ? UF : UB;
-        vPush(D_, 0, F10(20));
+        vPush(D_, 0, fwd ? F10(40) : F10(20));
         vPush(dg, 0, F10(20));
         vPush(hz, 0, F10(30));
         vPush(up, 0, F10(30));
@@ -905,32 +906,17 @@ namespace {
         }
         if (V.win != W_NONE) {
             if (V.win == W_HK) {
-                // st.HK 12f window: MP + HP -> OD thunder jump (qcb), Macro 1/2 -> HP thunder jump (qcb),
-                // MK -> OD burning kick (qcf, +5f slower = starts at 17f)
-                if (aaRising) {
-                    freeOwnedPins |= aaRising;    // claim this Macro 1/2 press so stored anti-air does not fire
-                    if (!V.winPick) {
-                        V.winPick = HP;
-                        V.hkAASide = (aaRising & m1) ? +1 : -1;
-                    }
-                }
+                // st.HK 12f window: MP -> OD thunder jump (qcb), HP -> HP thunder jump (qcb),
+                // MK -> OD burning kick (qcf, +5f slower = starts at 17f). Macro 1/2 stays anti-air only.
                 if (rising & MK) {
                     V.suppress |= MK;
-                    if (!V.winPick) {
-                        V.winPick = LK | MK;
-                        V.hkAASide = 0;
-                    }
-                }
-                if (rising & MP) V.hkMPAt = now;
-                if (rising & HP) V.hkHPAt = now;
-                bool mpRecent = V.hkMPAt && (now - V.hkMPAt <= V_CHORD_WIN_US || (phys & MP));
-                bool hpRecent = V.hkHPAt && (now - V.hkHPAt <= V_CHORD_WIN_US || (phys & HP));
-                if (!V.winPick && (rising & (MP | HP)) && mpRecent && hpRecent) {
-                    V.winPick = LP | MP;
-                    V.hkAASide = 0;
-                    V.suppress |= (MP | HP);
-                } else if (V.winPick == (LP | MP)) {
-                    V.suppress |= rising & (MP | HP);
+                    if (!V.winPick) V.winPick = LK | MK;
+                } else if (rising & MP) {
+                    V.suppress |= MP;
+                    if (!V.winPick) V.winPick = LP | MP;
+                } else if (rising & HP) {
+                    V.suppress |= HP;
+                    if (!V.winPick) V.winPick = HP;
                 }
             } else if (V.win == W_SZ && !V.winPick && now >= V.winAt + V_WIN_SZ_US) {
                 // Extended late HK-only window (17f..26f, or ..29f for raw seismo): punches close it cleanly;
@@ -1046,10 +1032,13 @@ namespace {
                 V.suppress |= XBTN;
                 seqLevel1(); armSpamFromSeq(0, true); startSeq(now, 0, 0);
                 if (runSeq(gp, now, rel)) return true;
-            } else if ((rising & PUNCH_MASK) && detectSeismoMotion(now)) {
+            } else if ((rising & PUNCH_MASK) && (detectSeismoMotion(now) ||
+                       (V.crMPAt && now - V.crMPAt <= 27ULL * FRAME_US && detectSeismoMotionDir(now, B_, DB)))) {
                 // you did a seismo yourself: the punch goes out as it is and the seismo window opens
                 // after ↓ + HP: floor at ↓ + HP + 26f (smoothly drops to 0 at 26f+, burning kick always starts at 44f)
-                // after ↓ + MP (within 27f): auto-OD + 1f extra (total +2f with OD); manual OD: +1f
+                // after ↓ + MP (within 27f): works in both directions (flips side to match), auto-OD + 1f extra (total +2f with OD); manual OD: +1f
+                bool fromCrMP = V.crMPAt && now - V.crMPAt <= 27ULL * FRAME_US;
+                if (fromCrMP && !detectSeismoMotion(now)) aaSide(!V.facingRight);   // opposite-side cr.MP -> OD seismo flips side
                 uint64_t winAt = now;
                 bool fromCrHP = V.crHPAt && now < V.crHPAt + 26ULL * FRAME_US;
                 if (fromCrHP) {
@@ -1058,7 +1047,6 @@ namespace {
                 V.crHPAt = 0;
                 uint32_t p = rising & PUNCH_MASK;
                 bool isOD = popcount32(p) >= 2;
-                bool fromCrMP = V.crMPAt && now - V.crMPAt <= 27ULL * FRAME_US;
                 // within 27f of your ↓ + MP: always OD (LP is added to MP / HP, MP to LP) on the same frame
                 if (fromCrMP && popcount32(p) == 1) {
                     V.odPunch = p; V.odExtra = (p == LP) ? MP : LP;
@@ -1311,10 +1299,15 @@ namespace {
         }
         seqQuarter(side, pinkGear == MP ? (LK | MK) : LK, 12, 22);
     }
-    void seqCommandGrab(uint32_t punch, bool holdingFwd) {   // half-circle back: → ↘ ↙ ← + punch
+    // Smart start (6f) for command grabs: skip the opening → if forward is held or was released within 6f (prevents accidental dash)
+    bool recentFwd(uint64_t now) {
+        uint64_t t = dirLastHeld[V.facingRight ? 3 : 2];
+        return t && (now - t) <= SKIP_WINDOW_US;
+    }
+    void seqCommandGrab(uint32_t punch, bool skipFwd) {   // half-circle back: → ↘ ↙ ← + punch
         vClear();
         auto ar = [](){ return randomRange(F10(12), F10(20)); };
-        if (!holdingFwd) vPush(F_, 0, ar());      // smart start: already holding → = skip it
+        if (!skipFwd) vPush(F_, 0, ar());                 // smart start: forward held / within 6f = skip it
         vPush(DF, 0, ar());
         vPush(DB, 0, ar());
         vPush(B_, punch, vBtn());
@@ -1396,7 +1389,7 @@ namespace {
         if (manon && (physRise & (PUNCH_MASK | KICK_MASK)) && sawQuarterCircle(now)) lvl3Until = now + 30ULL * FRAME_US;
         // Manon: your HP standing or walking (no ↑ / ↓), not during a macro
         if (manon && (physRise & HP) && !V.playing && !(dpad & (GAMEPAD_MASK_UP | GAMEPAD_MASK_DOWN))) manonHPAt = now;
-        if (alexActive) {                       // Alex stance: ↓ + 2 punches enters; →+LP, MP, any kick, ↑, or LP+LK exits
+        if (alexActive) {                       // Alex stance: ↓ + 2 punches enters; →+LP, MP, HP, any kick, ↑, or LP+LK exits
             bool downNow = (dpad & GAMEPAD_MASK_DOWN) != 0;
             uint32_t heldP = phys & PUNCH_MASK;
             bool entered = !alexStance && downNow && popcount32(heldP) >= 2 && ((physRise & PUNCH_MASK) || downRise);
@@ -1404,8 +1397,7 @@ namespace {
                 alexStance = true;
             } else if (alexStance) {
                 bool exitStance = ((physRise & LP) && (prel & RF))
-                               || (physRise & MP)
-                               || (physRise & KICK_MASK)
+                               || (physRise & (MP | HP | KICK_MASK))
                                || (dpad & GAMEPAD_MASK_UP)
                                || ((phys & (LP | LK)) == (LP | LK) && (physRise & (LP | LK)));
                 if (exitStance) alexStance = false;
@@ -1467,7 +1459,7 @@ namespace {
         }
         if (rise & (m5 | m6)) {
             // Alex: Macro 5 = LP, Macro 6 = HP. Manon: the other way round (Macro 5 = HP, Macro 6 = LP).
-            seqCommandGrab((((rise & m5) != 0) != manon) ? LP : HP, (prel & RF) && !(prel & RD));
+            seqCommandGrab((((rise & m5) != 0) != manon) ? LP : HP, recentFwd(now));
             uint32_t odHeld = alexActive ? (phys & PUNCH_MASK) : (phys & HP);
             cgrab = true; cgrabOD = odHeld != 0;
             if (cgrabOD) { V.suppress |= odHeld; V.seq[V.seqLen - 1].btn = LP | HP; }
@@ -1659,7 +1651,7 @@ namespace {
                 V.suppress |= held;
                 return false;
             }
-            seqCommandGrab(cammyFree == HP ? (LK | MK) : LK, (e.prel & RF) && !(e.prel & RD));
+            seqCommandGrab(cammyFree == HP ? (LK | MK) : LK, recentFwd(now));
             e.air = false;
             return play(gp, now, e.prel);
         }
