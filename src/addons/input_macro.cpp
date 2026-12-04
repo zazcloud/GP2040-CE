@@ -1458,8 +1458,8 @@ namespace {
             return false;                       // Manon without the window: normal super macro
         }
         if (rise & (m5 | m6)) {
-            // Alex: Macro 5 = LP, Macro 6 = HP. Manon: the other way round (Macro 5 = HP, Macro 6 = LP).
-            seqCommandGrab((((rise & m5) != 0) != manon) ? LP : HP, recentFwd(now));
+            // Alex & Manon: Macro 5 = HP, Macro 6 = LP.
+            seqCommandGrab((rise & m5) ? HP : LP, recentFwd(now));
             uint32_t odHeld = alexActive ? (phys & PUNCH_MASK) : (phys & HP);
             cgrab = true; cgrabOD = odHeld != 0;
             if (cgrabOD) { V.suppress |= odHeld; V.seq[V.seqLen - 1].btn = LP | HP; }
