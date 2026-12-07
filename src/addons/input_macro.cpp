@@ -1693,20 +1693,69 @@ namespace {
     }
     // ---------------- Aki: Macro 1 qcf+HP, 2 qcb+HP, 3 qcf qcf+HP, 4 qcb qcb+HP, 5 qcf qcf+kick, 6 qcb qcb+kick
     // (kick = LK / HK random; macros fixed on screen, only X follows the side switch); your ↓+HK then X within 25f = qcf qcf + kick
+    // Ingrid: standing HK (not within 40f of ↑) silently buffers ↓ ↘ → (2-3f/arrow) for 44f; X during buffer -> 3-5f kick,
+    // then if X is still held: super if time remains in 44f, otherwise normal X. Any macro or other attack cancels the buffer.
     Eng eAki;
     uint64_t akiHKAt = 0;
+    uint64_t ingridJumpUntil = 0, ingridBufAt = 0, ingridBufStepAt = 0;
+    uint32_t ingridBufDur = 0;
+    int      ingridBufPhase = 0;
+    bool     ingridBufOn = false, ingridKickWait = false;
     bool akiProcess(Gamepad* gp, uint64_t now, const uint32_t* m, bool macroBusy) {
         Eng& e = eAki;
-        e.read(gp, m[0] | m[1] | m[2] | m[3] | m[4] | m[5], now, ENG_STICK);
+        e.read(gp, m[0] | m[1] | m[2] | m[3] | m[4] | m[5], now, ENG_STICK | (ingridActive ? ENG_JUMP : 0));
         uint32_t rise = e.rise;
-        // Aki: your ↓ + HK. Ingrid: your HK standing or walking (no ↑ / ↓).
-        bool hkOk = ingridActive ? !(e.ad & (GAMEPAD_MASK_UP | GAMEPAD_MASK_DOWN)) : (e.ad & GAMEPAD_MASK_DOWN) != 0;
-        if ((e.physRise & HK) && hkOk) akiHKAt = now;
+        if (ingridActive && e.upRise) ingridJumpUntil = now + 40ULL * FRAME_US;
+        // Aki: your ↓ + HK opens the 25f window.
+        if (!ingridActive && (e.physRise & HK) && (e.ad & GAMEPAD_MASK_DOWN)) akiHKAt = now;
         if (V.playing) {
             if (runSeq(gp, now, e.prel)) return true;
+            if (ingridActive && ingridKickWait) {
+                ingridKickWait = false;
+                if ((e.phys & XBTN) && !g_sagatBurnout) {
+                    if (now - ingridBufAt <= 44ULL * FRAME_US) {
+                        V.suppress |= XBTN;
+                        seqSagatLevel1(true);
+                        armSpamFromSeq(0, true);
+                        return play(gp, now, e.prel);
+                    }
+                    V.suppress &= ~XBTN;        // window expired while holding X: normal X comes out
+                }
+            }
         }
-        if (macroBusy) return false;
-        if ((e.physRise & XBTN) && !g_sagatBurnout && akiHKAt && now - akiHKAt <= (ingridActive ? 44ULL : 25ULL) * FRAME_US) {   // Ingrid 44f, Aki 25f
+        if (macroBusy) { ingridBufOn = false; return false; }
+        // Ingrid: silent super-motion buffer after standing HK
+        if (ingridActive && ingridBufOn) {
+            if (g_sagatBurnout || now - ingridBufAt > 44ULL * FRAME_US || rise || (e.physRise & ATTACK_MASK)) {
+                ingridBufOn = false;
+            } else if (e.physRise & XBTN) {
+                ingridBufOn = false;
+                V.suppress |= XBTN;
+                vClear();
+                vPush(F_, coin() ? LK : HK, randomRange(F10(30), F10(50)));
+                ingridKickWait = true;
+                return play(gp, now, e.prel);
+            } else if (now >= ingridBufAt + FRAME_US) {
+                if (now - ingridBufStepAt >= ingridBufDur) {
+                    ingridBufStepAt = now;
+                    ingridBufPhase = (ingridBufPhase + 1) % 3;
+                    ingridBufDur = randomRange(F10(20), F10(30));
+                }
+                uint8_t dir = (ingridBufPhase == 0) ? D_ : (ingridBufPhase == 1) ? DF : F_;
+                gp->state.dpad = toAbs(dir);
+            }
+        }
+        // Ingrid: standing / walking HK (no ↑ / ↓, outside 40f jump guard, not in burnout) starts the silent buffer
+        if (ingridActive && !ingridBufOn && !g_sagatBurnout && !rise && (e.physRise & HK) &&
+                !(e.ad & (GAMEPAD_MASK_UP | GAMEPAD_MASK_DOWN)) && now >= ingridJumpUntil) {
+            ingridBufOn = true;
+            ingridBufAt = now;
+            ingridBufPhase = 0;
+            ingridBufStepAt = now + FRAME_US;   // frame 1 stays clean standing HK; buffer starts on frame 2
+            ingridBufDur = randomRange(F10(20), F10(30));
+            ingridKickWait = false;
+        }
+        if (!ingridActive && (e.physRise & XBTN) && !g_sagatBurnout && akiHKAt && now - akiHKAt <= 25ULL * FRAME_US) {
             akiHKAt = 0;
             V.suppress |= XBTN;                 // X stays hidden until you let go of it
             seqSagatLevel1(true);               // qcf qcf + LK / HK
@@ -2380,7 +2429,7 @@ void InputMacro::preprocess()
             vbReset();
             eKim.air = false; eKim.jumpAt = 0; kimGear = HP;
             eChun.air = false; eChun.jumpAt = 0; chunGear = MK; chunHPAt = 0; chunHPFireAt = 0; chunMPAt = 0; chunHKAt = 0;
-            akiHKAt = 0;
+            akiHKAt = 0; ingridJumpUntil = 0; ingridBufOn = false; ingridBufAt = 0; ingridKickWait = false;
             eCammy.air = false; eCammy.jumpAt = 0; cammyFree = LP; chunFree = LK; freeOwnedPins = 0; afbSel = 1; afbPrev = false; afbRise = false;
             eMai.air = false; eMai.jumpAt = 0;
             lilySpd = false; lilyOD = false;
