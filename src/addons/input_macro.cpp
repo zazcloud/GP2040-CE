@@ -44,7 +44,8 @@ volatile int  g_ledFreePin       = -1;       // GPIO pin of the free button (of 
 volatile uint32_t g_ledFreeColor = 0;        // ... and its colour by the move stored on it
 volatile int  g_ledAfbPin        = -1;       // GPIO pin of the anti-fireball button (21), -1 = none in this profile
 volatile uint32_t g_ledAfbColor  = 0;        // ... and its colour by the strength stored on it
-volatile uint32_t g_sagatGearMask = 0;      // attack button of the current gear (red LED)
+volatile uint32_t g_sagatGearMask = 0;      // attack button of the current gear (red LED, or orange when pin 27 = dash)
+volatile bool g_p27DashMode      = false;   // pin 27 + HK mode: false = ↓ + HK (red), true = forward dash holding pin 27 (orange)
 
 namespace {
     // ---------------------------------------------------------------- tunables
@@ -1727,10 +1728,13 @@ namespace {
         return play(gp, now, e.prel);
     }
     // ---------------- pin 27 rule (every profile): press pin 27, then HK within 13f -> on frame 14 from the
-    // pin 27 press: ↓ + HK (Arjin: ↓ + MP) for 2-5f, pin 27 released even if held; then full control back.
+    // pin 27 press: either ↓ + HK for 2-5f (pin 27 released), or forward dash (→ N → within 7f, keeping pin 27 held).
+    // Hold pin 27 + MP for 15f = dash mode (gear LED orange); hold pin 27 + HP for 15f = ↓ + HK mode (gear LED red).
     // The HK pressed in the window never reaches the game (hidden until you let go of it).
-    uint64_t p27At = 0, p27End = 0;
-    bool p27Prev = false, p27Armed = false, p27Firing = false;
+    uint64_t p27At = 0, p27End = 0, p27FireStart = 0, p27SelAt = 0;
+    uint32_t p27D1 = 0, p27D2 = 0, p27SelBtn = 0;
+    bool p27Prev = false, p27Armed = false, p27Firing = false, p27FireDash = false;
+    uint8_t p27DashDir = 0;
     uint32_t p27HKHide = 0, prevP27Phys = 0;
     uint8_t dpadMaskForAction(GpioAction a) {
         switch (a) {
@@ -1761,12 +1765,20 @@ namespace {
             default: return 0;
         }
     }
-    // returns true while it owns the output (the ↓ + HK)
+    // returns true while it owns the output (↓ + HK or forward dash)
     bool pin27Process(Gamepad* gp, uint64_t now) {
         bool p = (gp->debouncedGpio & (1u << 27)) != 0;
         uint32_t phys = gp->state.buttons;
         uint32_t rise = phys & ~prevP27Phys;
         prevP27Phys = phys;
+        // Mode select: hold pin 27 + MP (15f) = dash, pin 27 + HP (15f) = ↓ + HK
+        uint32_t sel = p ? (phys & (MP | HP)) : 0;
+        if (sel == MP || sel == HP) {
+            if (sel != p27SelBtn) { p27SelBtn = sel; p27SelAt = now; }
+            else if (now - p27SelAt >= 15ULL * FRAME_US) g_p27DashMode = (sel == MP);
+        } else {
+            p27SelBtn = 0; p27SelAt = 0;
+        }
         if (p && !p27Prev && !p27Firing) { p27At = now; p27Armed = false; }
         p27Prev = p;
         p27HKHide &= phys;                          // let go of HK = it works again
@@ -1775,7 +1787,19 @@ namespace {
                 if (rise & HK) { p27Armed = true; p27HKHide |= HK; }
             } else if (p27Armed) {                  // frame 14
                 p27Firing = true;
-                { uint32_t d = randomRange(F10(20), F10(50)); p27End = now + d; p27ArrowEnd = p27End - arrowCut(d); }
+                p27FireDash = g_p27DashMode;
+                p27FireStart = now;
+                if (p27FireDash) {
+                    p27D1 = randomRange(F10(15), F10(22));
+                    p27D2 = randomRange(F10(15), F10(22));
+                    uint32_t d3 = randomRange(F10(18), F10(25));
+                    p27End = now + p27D1 + p27D2 + d3;   // total 4.8-6.9f (<= 7f)
+                    p27DashDir = V.facingRight ? GAMEPAD_MASK_RIGHT : GAMEPAD_MASK_LEFT;
+                } else {
+                    uint32_t d = randomRange(F10(20), F10(50));
+                    p27End = now + d;
+                    p27ArrowEnd = p27End - arrowCut(d);
+                }
             } else {
                 p27At = 0;                          // nothing in 13f: full control
             }
@@ -1784,9 +1808,15 @@ namespace {
         if (p27Firing) {
             if (now < p27End) {
                 uint32_t pinBtn = buttonMaskForAction(Storage::getInstance().getProfilePinMappings()[27].action);
-                if (now < p27ArrowEnd) gp->state.dpad = GAMEPAD_MASK_DOWN;
-                else gp->state.dpad &= ~dpadMaskForAction(Storage::getInstance().getProfilePinMappings()[27].action);
-                gp->state.buttons = (gp->state.buttons & ~(ATTACK_MASK | pinBtn)) | HK;
+                if (p27FireDash) {
+                    uint64_t el = now - p27FireStart;
+                    gp->state.dpad = (el < p27D1) ? p27DashDir : (el < p27D1 + p27D2) ? 0 : p27DashDir;
+                    gp->state.buttons = (gp->state.buttons & ~ATTACK_MASK) | pinBtn;
+                } else {
+                    if (now < p27ArrowEnd) gp->state.dpad = GAMEPAD_MASK_DOWN;
+                    else gp->state.dpad &= ~dpadMaskForAction(Storage::getInstance().getProfilePinMappings()[27].action);
+                    gp->state.buttons = (gp->state.buttons & ~(ATTACK_MASK | pinBtn)) | HK;
+                }
                 return true;
             }
             p27Firing = false; p27Armed = false; p27At = 0;

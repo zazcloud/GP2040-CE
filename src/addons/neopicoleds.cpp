@@ -30,6 +30,7 @@ extern volatile uint32_t g_ledFreeColor;         // ... and its colour by the st
 extern volatile int g_ledAfbPin;                 // GPIO pin of the anti-fireball button (21), -1 = none
 extern volatile uint32_t g_ledAfbColor;          // ... and its colour by the stored strength
 extern volatile uint32_t g_sagatGearMask;
+extern volatile bool g_p27DashMode;                // pin 27 mode: false = ↓ + HK (gear LED red), true = dash (gear LED orange)
 
 // CUSTOM: the LED under each physical button follows the board's original wiring
 // (pin -> LED index), not the remapped button. Find the LED of the physical button
@@ -689,8 +690,8 @@ void NeoPicoLEDAddon::process() {
                 }
             }
         }
-        int gidx = gear ? physLedForMask(gear) : -1;   // the physical button the gear is on
-        if (gidx >= 0 && gidx < 100) frame[gidx] = red;
+        int gidx = gear ? physLedForMask(gear) : -1;   // the physical button the gear is on (red = ↓+HK, orange = dash)
+        if (gidx >= 0 && gidx < 100) frame[gidx] = g_p27DashMode ? RGB(255, 90, 0).value(fmt, bx) : red;
         int fpin = g_ledFreePin;                       // the free button (of Macro 5 / 6): colour of its stored move
         if (fpin >= 0 && fpin < 30 && pinLed[fpin] >= 0)
             frame[pinLed[fpin]] = RGB((uint32_t)g_ledFreeColor).value(fmt, bx);
