@@ -977,6 +977,12 @@ namespace {
             if (V.burnout) { V.suppress |= XBTN; seqLevel1(); armSpamFromSeq(0, true); startSeq(now, 0, 0); }
         }
         if (V.playing) {
+            if (V.air && V.airBtn == LK && (rising & LP) && now - V.airAt <= 2ULL * FRAME_US) {
+                // Air throw (LP + LK within 2f): cancel dive kick and let LP + LK go to the game
+                V.playing = false; V.air = false; V.suppress &= ~(LP | LK);
+                gp->state.buttons = (gp->state.buttons & ~V.suppress) | LP | LK;
+                return false;
+            }
             if (V.air && (rising & KICK_MASK) && now - V.airAt <= 2ULL * FRAME_US && V.seqPos < V.seqLen) {
                 uint32_t extra = rising & KICK_MASK;
                 V.airBtn |= extra; V.suppress |= extra;
@@ -998,15 +1004,18 @@ namespace {
             if (runSeq(gp, now, rel)) return true;
         }
 
-        // ---- Air dive kick (Chun-Li style, 16f window): diagonal jump + kick = qcf toward jump (2f OD join, flips side)
-        if (!V.playing && !otherMacroBusy && V.win == W_NONE && (rising & KICK_MASK) &&
-                V.jumpAt && now - V.jumpAt <= 16ULL * FRAME_US) {
-            V.airBtn = rising & KICK_MASK; V.airAt = now; V.jumpAt = 0;
-            V.suppress |= V.airBtn;
-            seqQuarter(V.jumpDir, V.airBtn, 12, 18);
-            startSeq(now, 0, 0);
-            V.air = true;
-            if (runSeq(gp, now, rel)) return true;
+        // ---- Air dive kick (Chun-Li style, 16f window): diagonal jump + kick = qcf toward jump (2f OD join, flips side; LP+LK = air throw)
+        {
+            uint32_t dk = rising & KICK_MASK;
+            if (!V.playing && !otherMacroBusy && V.win == W_NONE && dk && !(dk == LK && (phys & LP)) &&
+                    V.jumpAt && now - V.jumpAt <= 16ULL * FRAME_US) {
+                V.airBtn = dk; V.airAt = now; V.jumpAt = 0;
+                V.suppress |= V.airBtn;
+                seqQuarter(V.jumpDir, V.airBtn, 12, 18);
+                startSeq(now, 0, 0);
+                V.air = true;
+                if (runSeq(gp, now, rel)) return true;
+            }
         }
 
         // ---- new triggers (idle)
@@ -1258,6 +1267,17 @@ namespace {
             seqQuarter(h, airBtn, 12, 18);
             air = true;
             return play(gp, now, prel);
+        }
+        // Air throw (LP + LK within 2f): cancel the just-started dive kick and output LP + LK cleanly
+        bool airThrowCancel(Gamepad* gp, uint64_t now) {
+            if (!air || now - airAt > 2ULL * FRAME_US) return false;
+            if ((airBtn == LK && (physRise & LP)) || (airBtn == LP && (physRise & LK))) {
+                V.playing = false; air = false;
+                V.suppress &= ~(LP | LK);
+                gp->state.buttons |= (LP | LK);
+                return true;
+            }
+            return false;
         }
         // OD: a second button within 2f joins the air special
         void airOD(uint32_t extra, uint64_t now) {
@@ -1619,12 +1639,16 @@ namespace {
         uint32_t freeRise = jamieActive ? (e.rise & freePin(m5, m6)) : 0;
         freeOwnedPins = (freeOwnedPins | freeRise) & (uint32_t)gp->debouncedGpio;
         if (V.playing) {
+            if (e.airThrowCancel(gp, now)) return false;
             e.airOD(physRise & KICK_MASK, now);
             if (e.run(gp, now)) return true;
         }
         if (macroBusy) return false;
-        // diagonal jump, then a kick within 25f: qcb away from the jump (↗ -> ↓ ↙ ←, ↖ -> ↓ ↘ →) + that kick
-        if ((physRise & KICK_MASK) && e.jumped(now, 25)) return e.startAir(gp, now, physRise & KICK_MASK, -e.jumpDir);
+        // diagonal jump, then a kick within 25f: qcb away from the jump (↗ -> ↓ ↙ ←, ↖ -> ↓ ↘ →) + that kick (LP+LK = air throw)
+        {
+            uint32_t dk = physRise & KICK_MASK;
+            if (dk && !(dk == LK && (phys & LP)) && e.jumped(now, 25)) return e.startAir(gp, now, dk, -e.jumpDir);
+        }
         if (afbFire(phys)) {                        // pin 21: anti-fireball (Cammy qcb + punch, Jamie qcf + kick)
             e.air = false;
             return play(gp, now, e.prel);
@@ -1673,11 +1697,12 @@ namespace {
         e.read(gp, m1 | m2 | m3 | m4, now, ENG_STICK | ENG_JUMP);
         uint32_t phys = e.phys, physRise = e.physRise;
         if (V.playing) {
+            if (e.airThrowCancel(gp, now)) return false;
             if (e.run(gp, now)) return true;
         }
         if (macroBusy) return false;
-        // diagonal jump, then LP within 33f: qcb away from the jump (↗ -> ↓ ↙ ←, ↖ -> ↓ ↘ →) + LP
-        if ((physRise & LP) && e.jumped(now, 33)) return e.startAir(gp, now, LP, -e.jumpDir);
+        // diagonal jump, then LP within 33f: qcb away from the jump (↗ -> ↓ ↙ ←, ↖ -> ↓ ↘ →) + LP (LP+LK = air throw)
+        if ((physRise & LP) && !(phys & LK) && e.jumped(now, 33)) return e.startAir(gp, now, LP, -e.jumpDir);
         if ((e.rise & (m1 | m2)) && gearMask[0] == LP && !(phys & ATTACK_MASK)) {
             seqAirThrow((e.rise & m1) != 0);
             e.air = false;
@@ -1840,6 +1865,8 @@ namespace {
     // (a late second press: between its own frame and the end of the range)
     uint64_t chunHPAt = 0, chunHPFireAt = 0, chunMPAt = 0, chunHKAt = 0;
     bool     chunHPCrouch = false;                  // first HP was crouching
+    bool     chunStanceSeq = false, chunChargeOn = false;   // auto down-back charge after qcb+HP stance
+    uint64_t chunChargeEndAt = 0;
     JumpGuard chunGuard;
     void chunArm(uint64_t first, uint64_t loFrame, uint64_t hiFrame, uint64_t now) {
         uint64_t lo = first + (loFrame - 1) * FRAME_US, hi = first + (hiFrame - 1) * FRAME_US;
@@ -1853,10 +1880,24 @@ namespace {
         uint8_t ad = e.ad;
         if (e.upRise) chunGuard.arm(now);
         if (V.playing) {
-            e.airOD(physRise & KICK_MASK, now);
+            if (e.airThrowCancel(gp, now)) return false;
             if (e.run(gp, now)) return true;
+            if (chunStanceSeq) {
+                chunStanceSeq = false;
+                chunChargeOn = true; chunChargeEndAt = 0;   // qcb+HP finished -> hold down-back charge
+            }
         }
-        if (macroBusy) return false;
+        if (macroBusy) { chunChargeOn = false; chunChargeEndAt = 0; return false; }
+        // Auto down-back charge after stance (qcb+HP): releases immediately on forward / up / macro, or 10f after any attack
+        if (chunChargeOn) {
+            bool fwdOrUp = (e.prel & RF) || (ad & GAMEPAD_MASK_UP);
+            if (fwdOrUp || rise || (chunChargeEndAt && now >= chunChargeEndAt)) {
+                chunChargeOn = false; chunChargeEndAt = 0;
+            } else {
+                if ((physRise & ATTACK_MASK) && !chunChargeEndAt) chunChargeEndAt = now + 10ULL * FRAME_US;
+                gp->state.dpad = toAbs(DB);
+            }
+        }
         uint32_t cr = physRise;                     // presses that count for the double-press cancels
         if ((cr & CHUN_CANCEL_BTNS) && chunGuard.take(now)) {   // protected press after a jump: a normal hit
             cr &= ~CHUN_CANCEL_BTNS;
@@ -1892,16 +1933,16 @@ namespace {
         }
         if (chunHPFireAt && now >= chunHPFireAt) {   // qcb + HP (follows the side)
             chunHPFireAt = 0; chunHPAt = 0; chunMPAt = 0; chunHKAt = 0;
+            chunChargeOn = false; chunChargeEndAt = 0;
             seqQuarter(sideH(false), HP, 12, 20);
+            chunStanceSeq = true;
             e.air = false;
             return play(gp, now, e.prel);
         }
-        // dive: diagonal jump, then LK or 2 kicks (OD) within 23f = qcf toward the jump (↗ -> ↓ ↘ →, ↖ -> ↓ ↙ ←)
-        uint32_t dk = physRise & KICK_MASK;
-        if (dk && e.jumped(now, 23)) {
-            uint32_t heldK = phys & KICK_MASK;
-            if ((dk & LK) || popcount32(heldK) >= 2)
-                return e.startAir(gp, now, popcount32(heldK) >= 2 ? heldK : LK, e.jumpDir);
+        // dive: diagonal jump, then LK only within 23f = qcf toward the jump (no OD dive; LP+LK = air throw)
+        if ((physRise & LK) && !(phys & LP) && e.jumped(now, 23)) {
+            chunChargeOn = false; chunChargeEndAt = 0;
+            return e.startAir(gp, now, LK, e.jumpDir);
         }
         if (!rise) return false;
         if (rise & (m[0] | m[1])) {
@@ -1966,13 +2007,15 @@ namespace {
             return false;
         }
         if (V.playing) {
+            if (e.airThrowCancel(gp, now)) return false;
             e.airOD(e.physRise & (kimAirPunch ? PUNCH_MASK : KICK_MASK), now);
             if (e.run(gp, now)) return true;
         }
         if (macroBusy) return false;
         uint32_t ap = e.physRise & PUNCH_MASK, ak = e.physRise & KICK_MASK;
-        bool airP = ap && e.jumped(now, 25);          // punch: 25f window
-        bool airK = !airP && ak && e.jumped(now, 20); // kick: 20f window
+        bool airThrow = (phys & (LP | LK)) == (LP | LK);
+        bool airP = !airThrow && ap && e.jumped(now, 25);          // punch: 25f window
+        bool airK = !airThrow && !airP && ak && e.jumped(now, 20); // kick: 20f window
         if (airP || airK) {
             kimAirPunch = airP;                     // punch: qcf toward the jump; kick: qcb away from it
             return e.startAir(gp, now, airP ? ap : ak, airP ? e.jumpDir : -e.jumpDir);
@@ -2416,7 +2459,7 @@ void InputMacro::preprocess()
             setProfileFlags();
             vbReset();
             eKim.air = false; eKim.jumpAt = 0; kimGear = HP;
-            eChun.air = false; eChun.jumpAt = 0; chunGear = MK; chunHPAt = 0; chunHPFireAt = 0; chunMPAt = 0; chunHKAt = 0;
+            eChun.air = false; eChun.jumpAt = 0; chunGear = MK; chunHPAt = 0; chunHPFireAt = 0; chunMPAt = 0; chunHKAt = 0; chunStanceSeq = false; chunChargeOn = false; chunChargeEndAt = 0;
             akiHKAt = 0;
             eCammy.air = false; eCammy.jumpAt = 0; cammyFree = LP; chunFree = LK; freeOwnedPins = 0; afbSel = 1; afbPrev = false; afbRise = false;
             eMai.air = false; eMai.jumpAt = 0;
