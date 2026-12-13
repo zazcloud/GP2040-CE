@@ -1896,8 +1896,13 @@ namespace {
             e.air = false;
             return play(gp, now, e.prel);
         }
-        // dive: diagonal jump, then a kick within 23f = qcf toward the jump (↗ -> ↓ ↘ →, ↖ -> ↓ ↙ ←) + that kick
-        if ((physRise & KICK_MASK) && e.jumped(now, 23)) return e.startAir(gp, now, physRise & KICK_MASK, e.jumpDir);
+        // dive: diagonal jump, then LK or 2 kicks (OD) within 23f = qcf toward the jump (↗ -> ↓ ↘ →, ↖ -> ↓ ↙ ←)
+        uint32_t dk = physRise & KICK_MASK;
+        if (dk && e.jumped(now, 23)) {
+            uint32_t heldK = phys & KICK_MASK;
+            if ((dk & LK) || popcount32(heldK) >= 2)
+                return e.startAir(gp, now, popcount32(heldK) >= 2 ? heldK : LK, e.jumpDir);
+        }
         if (!rise) return false;
         if (rise & (m[0] | m[1])) {
             uint32_t held = phys & KICK_MASK;
