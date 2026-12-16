@@ -1878,7 +1878,10 @@ namespace {
         e.read(gp, m[0] | m[1] | m[2] | m[3] | m[4] | m[5], now, ENG_STICK | ENG_JUMP);
         uint32_t rise = e.rise, phys = e.phys, physRise = e.physRise;
         uint8_t ad = e.ad;
-        if (e.upRise) chunGuard.arm(now);
+        if (e.upRise) {
+            chunGuard.arm(now);
+            chunHPAt = 0; chunMPAt = 0; chunHKAt = 0; chunHPFireAt = 0;
+        }
         if (V.playing) {
             if (e.airThrowCancel(gp, now)) return false;
             if (e.run(gp, now)) return true;
@@ -1898,11 +1901,7 @@ namespace {
                 gp->state.dpad = toAbs(DB);
             }
         }
-        uint32_t cr = physRise;                     // presses that count for the double-press cancels
-        if ((cr & CHUN_CANCEL_BTNS) && chunGuard.take(now)) {   // protected press after a jump: a normal hit
-            cr &= ~CHUN_CANCEL_BTNS;
-            chunHPAt = 0; chunMPAt = 0; chunHKAt = 0; chunHPFireAt = 0;
-        }
+        uint32_t cr = (now < chunGuard.until) ? 0 : physRise;   // block all button cancels during the full 43f jump
         if (cr & HP) {
             if (chunHPAt && !chunHPFireAt && now - chunHPAt < (chunHPCrouch ? 18ULL : 12ULL) * FRAME_US) {   // second HP inside the window
                 V.suppress |= HP;
