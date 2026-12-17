@@ -1717,10 +1717,23 @@ namespace {
         }
         return false;
     }
+    // Shared OD DP (↓ N ↓ + LK+MK) with smart N prefix when crouching or walking (Ingrid M5/6, Chun-Li M5/6)
+    void seqDownDownOD(uint8_t ad) {
+        bool crouch = (ad & GAMEPAD_MASK_DOWN) != 0;
+        bool walking = !crouch && (ad & (GAMEPAD_MASK_LEFT | GAMEPAD_MASK_RIGHT)) != 0;
+        vClear();
+        if (crouch || walking) vPush(N_, 0, randomRange(F10(10), F10(20)));
+        vPush(D_, 0, randomRange(F10(13), F10(24)));
+        vPush(N_, 0, randomRange(F10(10), F10(20)));
+        vPush(D_, LK | MK, randomRange(F10(20), F10(40)));
+    }
     // ---------------- Aki: Macro 1 qcf+HP, 2 qcb+HP, 3 qcf qcf+HP, 4 qcb qcb+HP, 5 qcf qcf+kick, 6 qcb qcb+kick
     // (kick = LK / HK random; macros fixed on screen, only X follows the side switch); your ↓+HK then X within 25f = qcf qcf + kick
+    // Ingrid: Macro 1/2 gear = LK (qcf/qcb + LK) or HK (back+HP 2-5f, N 3-6f, back+HP 3-5f, fixed on screen);
+    //   Macro 3/4 = punch supers; Macro 5/6 = ↓ N ↓ + LK+MK (smart N); st.HK then X within 44f = qcf qcf + kick
     Eng eAki;
     uint64_t akiHKAt = 0;
+    uint32_t ingridGear = LK;
     bool akiProcess(Gamepad* gp, uint64_t now, const uint32_t* m, bool macroBusy) {
         Eng& e = eAki;
         e.read(gp, m[0] | m[1] | m[2] | m[3] | m[4] | m[5], now, ENG_STICK);
@@ -1740,15 +1753,36 @@ namespace {
             return play(gp, now, e.prel);
         }
         // macros are fixed on screen (not the side switch): "right" = toward →, "left" = toward ←
-        if (rise & (m[0] | m[1])) {             // ↓ ↘ → + HP / ↓ ↙ ← + HP (Ingrid: + LK)
-            aaSide((rise & m[0]) != 0);
-            seqQuarter((rise & m[0]) ? +1 : -1, ingridActive ? LK : HP, 12, 20);
+        if (rise & (m[0] | m[1])) {             // Aki: qcf/qcb + HP; Ingrid: gear LK (qcf/qcb + LK) or HK (back+HP, N, back+HP)
+            if (ingridActive) {
+                uint32_t held = e.phys & ATTACK_MASK;
+                if (held) {
+                    if (popcount32(held) == 1 && (held == LK || held == HK)) ingridGear = held;
+                    V.suppress |= held;
+                    return false;
+                }
+            }
+            bool right = (rise & m[0]) != 0;
+            aaSide(right);
+            if (ingridActive && ingridGear == HK) {
+                uint8_t back = absDir(false, right ? -1 : +1);   // Macro 1 = ←+HP, Macro 2 = →+HP (fixed on screen)
+                vClear();
+                vPush(back, HP, randomRange(F10(20), F10(50)));
+                vPush(N_, 0, randomRange(F10(30), F10(60)));
+                vPush(back, HP, randomRange(F10(30), F10(50)));
+            } else {
+                seqQuarter(right ? +1 : -1, ingridActive ? LK : HP, 12, 20);
+            }
         } else if (rise & (m[2] | m[3])) {      // supers: ↓ ↘ → ↓ ↘ → / ↓ ↙ ← ↓ ↙ ← + HP (Ingrid: LP / HP random)
             seqSuperFixed((rise & m[2]) ? +1 : -1, ingridActive ? (coin() ? LP : HP) : HP);
             armSpamFromSeq(rise & (m[2] | m[3]), false);
-        } else if (rise & (m[4] | m[5])) {      // ↓ ↘ → ↓ ↘ → / ↓ ↙ ← ↓ ↙ ← + LK / HK
-            seqSuperFixed((rise & m[4]) ? +1 : -1, coin() ? LK : HK);
-            armSpamFromSeq(rise & (m[4] | m[5]), false);
+        } else if (rise & (m[4] | m[5])) {
+            if (ingridActive) {
+                seqDownDownOD(e.ad);            // Ingrid M5/6: ↓ N ↓ + LK+MK with smart N
+            } else {
+                seqSuperFixed((rise & m[4]) ? +1 : -1, coin() ? LK : HK);
+                armSpamFromSeq(rise & (m[4] | m[5]), false);
+            }
         } else return false;
         return play(gp, now, e.prel);
     }
@@ -1855,22 +1889,17 @@ namespace {
     // ---------------- Chun-Li
     // Macro 1 / 2 = gear: ↓ N ↓ + gear kick (MK by default; hold a kick + gear button to change it).
     //   Crouching (↓ or a down-diagonal held): N, ↓, N, ↓ + LK+MK (OD). Macro 1 -> facing right, Macro 2 -> facing left.
-    // Macro 3 = ↓↙←↓↙← + LK/HK, Macro 4 = ↓↘→↓↘→ + LK/HK, Macro 5 = ↓↘→↓↘→ + LP/HP, Macro 6 = ↓↙←↓↙← + LP/HP (fixed).
-    // Dive: diagonal jump, then a kick within 23f = qcf toward the jump + that kick (two kicks within 2f = OD);
-    //   after it the side follows the jump (↗ -> facing right, ↖ -> facing left).
+    // Macro 3 = ↓↙←↓↙← + LK/HK, Macro 4 = ↓↘→↓↘→ + LK/HK (fixed).
+    // Macro 5 / 6 = ↓ N ↓ + LK+MK (OD DP with smart N), except within 12f of ↓+MK -> Level 1 super (M5 qcfqcf / M6 qcbqcb + LP/HP).
+    // Dive: diagonal jump, then LK only within 23f = qcf toward the jump + LK (LP+LK = air throw).
     Eng eChun;
     uint32_t chunGear = MK;
-    uint32_t chunFree = LK;                         // kick chosen for the free button: LK / MK = qcb + HK, HK = qcb + LK+MK (OD)
-    // qcb + HP cancels (follow the side); the second press never reaches the game:
-    //   HP, then HP again within 12f          -> starts at a random frame 8-12 from the first HP
-    //   crouch HP, then HP again within 18f   -> frame 18-23
-    //   crouch MP, then MP again within 12f   -> frame 8-12
-    //   standing / → / ← + HK, then HK again within 18f -> frame 18-23
-    // (a late second press: between its own frame and the end of the range)
-    uint64_t chunHPAt = 0, chunHPFireAt = 0, chunMPAt = 0, chunHKAt = 0;
+    // qcb + HP stance cancels (follow the side); MP triggers it (hidden from the game):
+    //   st.HP then MP within 12f          -> starts at a random frame 8-12 from the HP
+    //   crouch HP then MP within 18f      -> frame 18-23
+    //   standing / → / ← + HK then MP within 18f -> frame 18-23
+    uint64_t chunHPAt = 0, chunHPFireAt = 0, chunHKAt = 0, chunCrMKAt = 0;
     bool     chunHPCrouch = false;                  // first HP was crouching
-    bool     chunStanceSeq = false, chunChargeOn = false;   // auto down-back charge after qcb+HP stance
-    uint64_t chunChargeEndAt = 0;
     JumpGuard chunGuard;
     void chunArm(uint64_t first, uint64_t loFrame, uint64_t hiFrame, uint64_t now) {
         uint64_t lo = first + (loFrame - 1) * FRAME_US, hi = first + (hiFrame - 1) * FRAME_US;
@@ -1884,67 +1913,44 @@ namespace {
         uint8_t ad = e.ad;
         if (e.upRise) {
             chunGuard.arm(now);
-            chunHPAt = 0; chunMPAt = 0; chunHKAt = 0; chunHPFireAt = 0;
+            chunHPAt = 0; chunHKAt = 0; chunHPFireAt = 0; chunCrMKAt = 0;
         }
         if (V.playing) {
             if (e.airThrowCancel(gp, now)) return false;
             if (e.run(gp, now)) return true;
-            if (chunStanceSeq) {
-                chunStanceSeq = false;
-                chunChargeOn = true; chunChargeEndAt = 0;   // qcb+HP finished -> hold down-back charge
-            }
         }
-        if (macroBusy) { chunChargeOn = false; chunChargeEndAt = 0; return false; }
-        // Auto down-back charge after stance (qcb+HP): releases immediately on forward / up / macro, or 10f after any attack
-        if (chunChargeOn) {
-            bool fwdOrUp = (e.prel & RF) || (ad & GAMEPAD_MASK_UP);
-            if (fwdOrUp || rise || (chunChargeEndAt && now >= chunChargeEndAt)) {
-                chunChargeOn = false; chunChargeEndAt = 0;
-            } else {
-                if ((physRise & ATTACK_MASK) && !chunChargeEndAt) chunChargeEndAt = now + 10ULL * FRAME_US;
-                gp->state.dpad = toAbs(DB);
-            }
-        }
+        if (macroBusy) return false;
         uint32_t cr = (now < chunGuard.until) ? 0 : physRise;   // block all button cancels during the full 43f jump
-        if (cr & HP) {
-            if (chunHPAt && !chunHPFireAt && now - chunHPAt < (chunHPCrouch ? 18ULL : 12ULL) * FRAME_US) {   // second HP inside the window
-                V.suppress |= HP;
-                if (chunHPCrouch) chunArm(chunHPAt, 18, 23, now); else chunArm(chunHPAt, 8, 12, now);
-            } else if (!chunHPFireAt) {
-                chunHPAt = now;                     // first HP: goes out normally
-                chunHPCrouch = (ad & GAMEPAD_MASK_DOWN) != 0;
-            }
+        if ((cr & MK) && (ad & GAMEPAD_MASK_DOWN)) chunCrMKAt = now;   // ↓ + MK opens 12f super window for M5/M6
+        if ((cr & HP) && !chunHPFireAt) {
+            chunHPAt = now;
+            chunHPCrouch = (ad & GAMEPAD_MASK_DOWN) != 0;
+            chunHKAt = 0;
         }
-        if (cr & MP) {
-            if (chunMPAt && !chunHPFireAt && now - chunMPAt < 12ULL * FRAME_US) {   // second MP inside 12f
+        if ((cr & HK) && !chunHPFireAt) {
+            bool standing = !(ad & (GAMEPAD_MASK_UP | GAMEPAD_MASK_DOWN));
+            chunHKAt = standing ? now : 0;
+            if (standing) chunHPAt = 0;
+        }
+        if ((cr & MP) && !chunHPFireAt) {
+            if (chunHPAt && now - chunHPAt < (chunHPCrouch ? 18ULL : 12ULL) * FRAME_US) {
                 V.suppress |= MP;
-                chunArm(chunMPAt, 8, 12, now);
-                chunMPAt = 0;
-            } else {
-                chunMPAt = (ad & GAMEPAD_MASK_DOWN) ? now : 0;   // only a crouching MP starts it
-            }
-        }
-        if (cr & HK) {
-            if (chunHKAt && !chunHPFireAt && now - chunHKAt < 18ULL * FRAME_US) {   // second HK inside 18f
-                V.suppress |= HK;
+                if (chunHPCrouch) chunArm(chunHPAt, 18, 23, now); else chunArm(chunHPAt, 8, 12, now);
+                chunHPAt = 0;
+            } else if (chunHKAt && now - chunHKAt < 18ULL * FRAME_US) {
+                V.suppress |= MP;
                 chunArm(chunHKAt, 18, 23, now);
                 chunHKAt = 0;
-            } else {
-                bool standing = !(ad & (GAMEPAD_MASK_UP | GAMEPAD_MASK_DOWN));
-                chunHKAt = standing ? now : 0;      // standing HK, → + HK or ← + HK starts it
             }
         }
         if (chunHPFireAt && now >= chunHPFireAt) {   // qcb + HP (follows the side)
-            chunHPFireAt = 0; chunHPAt = 0; chunMPAt = 0; chunHKAt = 0;
-            chunChargeOn = false; chunChargeEndAt = 0;
+            chunHPFireAt = 0; chunHPAt = 0; chunHKAt = 0;
             seqQuarter(sideH(false), HP, 12, 20);
-            chunStanceSeq = true;
             e.air = false;
             return play(gp, now, e.prel);
         }
         // dive: diagonal jump, then LK only within 23f = qcf toward the jump (no OD dive; LP+LK = air throw)
         if ((physRise & LK) && !(phys & LP) && e.jumped(now, 23)) {
-            chunChargeOn = false; chunChargeEndAt = 0;
             return e.startAir(gp, now, LK, e.jumpDir);
         }
         if (!rise) return false;
@@ -1966,23 +1972,21 @@ namespace {
             e.air = false;
             return play(gp, now, e.prel);
         }
-        if (rise & freePin(m[4], m[5])) {           // free button: qcb + kick (follows the side)
-            uint32_t held = phys & ATTACK_MASK;
-            if (held) {                             // kick held + free button = choose its move
-                if (popcount32(held) == 1 && (held & KICK_MASK)) chunFree = held;
-                V.suppress |= held;
-                return false;
+        if (rise & (m[4] | m[5])) {
+            if (chunCrMKAt && now - chunCrMKAt <= 12ULL * FRAME_US) {
+                chunCrMKAt = 0;                     // within 12f of ↓+MK -> Level 1 super (same as before)
+                seqSuperFixed((rise & m[4]) ? +1 : -1, coin() ? LP : HP);
+                armSpamFromSeq(rise & (m[4] | m[5]), false);
+            } else {
+                seqDownDownOD(ad);                  // otherwise OD DP (↓ N ↓ + LK+MK with smart N)
             }
-            seqQuarter(sideH(false), chunFree == HK ? (LK | MK) : HK, 12, 18);
             e.air = false;
             return play(gp, now, e.prel);
         }
         if      (rise & m[2]) seqSuperFixed(-1, coin() ? LK : HK);
         else if (rise & m[3]) seqSuperFixed(+1, coin() ? LK : HK);
-        else if (rise & m[4]) seqSuperFixed(+1, coin() ? LP : HP);
-        else if (rise & m[5]) seqSuperFixed(-1, coin() ? LP : HP);
         else return false;
-        if (rise & (m[2] | m[3] | m[4] | m[5])) armSpamFromSeq(rise & (m[2] | m[3] | m[4] | m[5]), false);   // all supers repeat while held
+        armSpamFromSeq(rise & (m[2] | m[3]), false);
         e.air = false;
         return play(gp, now, e.prel);
     }
@@ -2064,22 +2068,11 @@ namespace {
         e.air = false;
         return play(gp, now, e.prel);
     }
-    // ---------------- X 3-press burst in ~6f (every SF profile, burnout off):
-    // ON 1.1f -> OFF 1.1f -> ON 1.1f -> OFF 1.1f -> stays ON while held (3 presses within ~6f).
-    bool xBurstPrev = false;
-    uint64_t xBurstAt = 0;
-    void applyXTurbo(Gamepad* gp, uint64_t now, bool physX) {
-        bool burn = viperMode ? V.burnout : g_sagatBurnout;
-        if (!physX || burn || !macrosOn || !(gp->state.buttons & XBTN)) { xBurstPrev = false; return; }
-        if (!xBurstPrev) { xBurstPrev = true; xBurstAt = now; }
-        uint64_t el = now - xBurstAt;
-        bool off = (el >= F10(11) && el < F10(22)) || (el >= F10(33) && el < F10(44));
-        if (off) gp->state.buttons &= ~XBTN;
-    }
+    // ---------------- Bane output guard (X = LB, Venom Boost MK, LT detect); SF profiles leave X normal
     struct XTurboGuard {
         Gamepad* gp; uint64_t now; bool physX;
         ~XTurboGuard() {
-            if (!baneActive) { applyXTurbo(gp, now, physX); return; }
+            if (!baneActive) return;
             if (gp->state.buttons & XBTN) gp->state.buttons = (gp->state.buttons & ~XBTN) | GAMEPAD_MASK_L1;   // Bane: X = LB
             if (vbOut || vbPhysMK) gp->state.buttons |= MK;   // your MK always comes out
             if (gp->state.buttons & GAMEPAD_MASK_L2) baneSawLT(now);
@@ -2462,9 +2455,9 @@ void InputMacro::preprocess()
             setProfileFlags();
             vbReset();
             eKim.air = false; eKim.jumpAt = 0; kimGear = HP;
-            eChun.air = false; eChun.jumpAt = 0; chunGear = MK; chunHPAt = 0; chunHPFireAt = 0; chunMPAt = 0; chunHKAt = 0; chunStanceSeq = false; chunChargeOn = false; chunChargeEndAt = 0;
-            akiHKAt = 0;
-            eCammy.air = false; eCammy.jumpAt = 0; cammyFree = LP; chunFree = LK; freeOwnedPins = 0; afbSel = 1; afbPrev = false; afbRise = false;
+            eChun.air = false; eChun.jumpAt = 0; chunGear = MK; chunHPAt = 0; chunHPFireAt = 0; chunHKAt = 0; chunCrMKAt = 0;
+            akiHKAt = 0; ingridGear = LK;
+            eCammy.air = false; eCammy.jumpAt = 0; cammyFree = LP; freeOwnedPins = 0; afbSel = 1; afbPrev = false; afbRise = false;
             eMai.air = false; eMai.jumpAt = 0;
             lilySpd = false; lilyOD = false;
             lukeHoldBtn = 0; lukeSuppress = 0; lukeTaken = false;
@@ -2663,6 +2656,8 @@ void InputMacro::preprocess()
     // CUSTOM: tell the LEDs which button the gear is on (Sagat / pink mode)
     if (chunActive) {
         g_sagatGearMask = chunGear;
+    } else if (ingridActive) {
+        g_sagatGearMask = ingridGear;
     } else if (kimActive) {
         g_sagatGearMask = kimGear;
     } else if (pinkActive) {
@@ -2684,11 +2679,10 @@ void InputMacro::preprocess()
         g_ledGear = !gear ? 0 : (gear & PUNCH_MASK) ? C_PUNCH : C_KICK;
         int pin = -1;
         uint32_t color = 0;
-        if (jamieActive || chunActive) {
+        if (jamieActive) {
             uint32_t pm = freePin(macroPinMasks[4], macroPinMasks[5]);
             if (pm) pin = __builtin_ctz(pm);
-            uint32_t sel = chunActive ? chunFree : cammyFree;
-            color = (sel & PUNCH_MASK) ? (sel == HP ? C_OD_PUNCH : C_PUNCH) : (sel == HK ? C_OD_KICK : C_KICK);
+            color = (cammyFree == HP) ? C_OD_PUNCH : C_PUNCH;
         }
         g_ledFreeColor = color;
         g_ledFreePin = pin;
