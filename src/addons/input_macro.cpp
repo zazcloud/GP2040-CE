@@ -1778,7 +1778,8 @@ namespace {
             armSpamFromSeq(rise & (m[2] | m[3]), false);
         } else if (rise & (m[4] | m[5])) {
             if (ingridActive) {
-                seqDownDownOD(e.ad);            // Ingrid M5/6: ↓ N ↓ + LK+MK with smart N
+                if (rise & freePin(m[4], m[5])) seqQuarter(sideH(false), MP | HP, 12, 18);   // Ingrid free button: qcb + OD punch (follows side)
+                else seqDownDownOD(e.ad);                                                     // Ingrid other M5/6: ↓ N ↓ + LK+MK with smart N
             } else {
                 seqSuperFixed((rise & m[4]) ? +1 : -1, coin() ? LK : HK);
                 armSpamFromSeq(rise & (m[4] | m[5]), false);
@@ -2068,11 +2069,21 @@ namespace {
         e.air = false;
         return play(gp, now, e.prel);
     }
-    // ---------------- Bane output guard (X = LB, Venom Boost MK, LT detect); SF profiles leave X normal
+    // ---------------- X (DI) turbo (every SF profile, burnout off): random 2-4f ON / 2-4f OFF
+    bool xTurboPrev = false, xTurboOn = true;
+    uint64_t xTurboNext = 0;
+    void applyXTurbo(Gamepad* gp, uint64_t now, bool physX) {
+        bool burn = viperMode ? V.burnout : g_sagatBurnout;
+        if (!physX || burn || !macrosOn || !(gp->state.buttons & XBTN)) { xTurboPrev = false; return; }
+        if (!xTurboPrev) { xTurboOn = true; xTurboNext = now + randomRange(F10(20), F10(40)); }
+        else if (now >= xTurboNext) { xTurboOn = !xTurboOn; xTurboNext = now + randomRange(F10(20), F10(40)); }
+        xTurboPrev = true;
+        if (!xTurboOn) gp->state.buttons &= ~XBTN;
+    }
     struct XTurboGuard {
         Gamepad* gp; uint64_t now; bool physX;
         ~XTurboGuard() {
-            if (!baneActive) return;
+            if (!baneActive) { applyXTurbo(gp, now, physX); return; }
             if (gp->state.buttons & XBTN) gp->state.buttons = (gp->state.buttons & ~XBTN) | GAMEPAD_MASK_L1;   // Bane: X = LB
             if (vbOut || vbPhysMK) gp->state.buttons |= MK;   // your MK always comes out
             if (gp->state.buttons & GAMEPAD_MASK_L2) baneSawLT(now);
@@ -2679,10 +2690,10 @@ void InputMacro::preprocess()
         g_ledGear = !gear ? 0 : (gear & PUNCH_MASK) ? C_PUNCH : C_KICK;
         int pin = -1;
         uint32_t color = 0;
-        if (jamieActive) {
+        if (jamieActive || ingridActive) {
             uint32_t pm = freePin(macroPinMasks[4], macroPinMasks[5]);
             if (pm) pin = __builtin_ctz(pm);
-            color = (cammyFree == HP) ? C_OD_PUNCH : C_PUNCH;
+            color = ingridActive ? C_OD_PUNCH : (cammyFree == HP ? C_OD_PUNCH : C_PUNCH);
         }
         g_ledFreeColor = color;
         g_ledFreePin = pin;
