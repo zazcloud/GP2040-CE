@@ -2069,14 +2069,18 @@ namespace {
         e.air = false;
         return play(gp, now, e.prel);
     }
-    // ---------------- X (DI) turbo (every SF profile, burnout off): random 2-4f ON / 2-4f OFF
+    // ---------------- X (DI) turbo (every SF profile, burnout off): random 2-4f ON / 2-4f OFF (Ingrid: 2f ON / 1-2f OFF)
     bool xTurboPrev = false, xTurboOn = true;
     uint64_t xTurboNext = 0;
     void applyXTurbo(Gamepad* gp, uint64_t now, bool physX) {
         bool burn = viperMode ? V.burnout : g_sagatBurnout;
         if (!physX || burn || !macrosOn || !(gp->state.buttons & XBTN)) { xTurboPrev = false; return; }
-        if (!xTurboPrev) { xTurboOn = true; xTurboNext = now + randomRange(F10(20), F10(40)); }
-        else if (now >= xTurboNext) { xTurboOn = !xTurboOn; xTurboNext = now + randomRange(F10(20), F10(40)); }
+        auto dur = [](bool on) {
+            if (ingridActive) return on ? F10(20) : randomRange(F10(10), F10(20));
+            return randomRange(F10(20), F10(40));
+        };
+        if (!xTurboPrev) { xTurboOn = true; xTurboNext = now + dur(true); }
+        else if (now >= xTurboNext) { xTurboOn = !xTurboOn; xTurboNext = now + dur(xTurboOn); }
         xTurboPrev = true;
         if (!xTurboOn) gp->state.buttons &= ~XBTN;
     }
