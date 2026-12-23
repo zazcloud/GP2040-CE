@@ -35,7 +35,7 @@ volatile bool g_viperFacingRight = true;   // true = player 1 side (left)
 volatile bool g_viperBurnout     = false;
 volatile bool g_sagatMode        = false;   // built-in Sagat macro set active (LEDs light yellow)
 volatile bool g_sagatBurnout     = false;   // Sagat burnout (orange LEDs, X = Level 1)
-volatile int  g_profilePic       = 0;       // screen picture: 0 Sagat, 1 Alex, 2 Manon, 3 Viper (stored splash), 4 Luke, 5 Lily, 6 Cammy, 7 Aki, 8 Chun-Li, 9 Ingrid, 10 Kimberly, 11 Jamie, 12 Bane, 13 Mai
+volatile int  g_profilePic       = 0;       // screen picture: 0 Sagat, 1 Alex, 2 Manon, 3 Viper (stored splash), 4 Luke, 5 Lily, 6 Cammy, 7 Aki, 8 Chun-Li, 9 Ingrid, 10 Kimberly, 11 Jamie, 12 Terry, 13 Mai
 volatile uint32_t g_ledBase      = 0xFFEB8C; // built-in profile LED colour (0xRRGGBB)
 volatile uint32_t g_ledBurn      = 0xFF7800; // ... and its burnout colour
 volatile bool g_ledRainbow       = false;    // Kimberly: fixed rainbow (a little dimmer) instead of g_ledBase
@@ -190,11 +190,12 @@ namespace {
     bool ingridActive = false;      // Ingrid profile (Aki engine: qcf/qcb + LK, punch supers, standing HK -> X = Level 1)
     bool chunActive = false;        // Chun-Li profile (↓↓ kick gear, air qcf kick dive; all six macros run by chunProcess)
     bool jamieActive = false;       // Jamie profile (Cammy's engine; its free button does the command grab / qcf kick)
-    bool baneActive = false;        // Bane (Injustice page): anti-air gear LP / MP, LT+RT, Venom Boost on MK, X = LB
     bool kimActive = false;         // Kimberly profile (anti-air gear, air qcf punch / qcb kick; all six macros run by kimProcess)
     bool maiActive = false;         // Mai profile (kick DP gear + LP air throw, air qcb LP dive 33f, qcbqcb/qcfqcf punch supers, kick OD DP)
+    bool terryActive = false;       // Terry profile (Sagat set, supers swapped: M3/4 = punch supers, burnout X = kick super)
     MacroOptions g_pinkOpts;        // Manon
     MacroOptions g_cammyOpts;       // Cammy, Jamie, Mai
+    MacroOptions g_terryOpts;       // Terry: Sagat DP gear & punch OD DP, punch supers on M3/4
     MacroOptions g_gearOnlyOpts;    // Lily, Alex: Sagat gear on Macro 1/2, Macro 3-6 run by the engine
     MacroOptions g_engineOpts;      // Aki, Chun-Li, Ingrid, Kimberly: all six macros run by the engine
     void buildEngineOptions() {
@@ -218,75 +219,20 @@ namespace {
             }
         }
     }
-    // Bane (Injustice): Macro 1/2 = Viper's anti-air motion with the LP / MP gear, Macro 3/4 = LT+RT,
-    // Macro 5 = ↓←→ + LK, Macro 6 = ↓→← + LK (fixed on screen)
-    MacroOptions g_baneOpts;
-    void buildBaneOptions() {
-        const uint32_t D = GAMEPAD_MASK_DD, L = GAMEPAD_MASK_DL, R = GAMEPAD_MASK_DR;
-        const SagatMacro BANE[6] = {
-            {"G aa right", 3, {{D, 25000u}, {D | L, 23332u}, {L | LP, 39996u}}},
-            {"G aa left",  3, {{D, 25000u}, {D | R, 23332u}, {R | LP, 39996u}}},
-            {"lt rt",      1, {{GAMEPAD_MASK_L2 | GAMEPAD_MASK_R2, 66666u}}},
-            {"lt rt",      1, {{GAMEPAD_MASK_L2 | GAMEPAD_MASK_R2, 66666u}}},
-            {"d b f lk",   3, {{D, 25000u}, {L, 23332u}, {R | LK, 39996u}}},
-            {"d f b lk",   3, {{D, 25000u}, {R, 23332u}, {L | LK, 39996u}}},
-        };
-        g_baneOpts = g_sagatOpts;
-        for (int i = 0; i < 6; i++) {
-            Macro& m = g_baneOpts.macroList[i];
-            const SagatMacro& d = BANE[i];
-            memset(m.macroLabel, 0, sizeof(m.macroLabel));
-            strncpy(m.macroLabel, d.label, sizeof(m.macroLabel) - 1);
-            m.macroInputs_count = d.n;
-            for (int k = 0; k < d.n; k++) {
-                m.macroInputs[k].buttonMask = d.s[k].mask;
-                m.macroInputs[k].duration = d.s[k].dur;
-                m.macroInputs[k].waitDuration = 0;
+    void buildTerryOptions() {
+        g_terryOpts = g_sagatOpts;
+        // Supers swapped relative to Sagat: Macro 3/4 end with punch (LP / HP random) instead of kick
+        for (int i = 2; i < 4; i++) {
+            Macro& m = g_terryOpts.macroList[i];
+            for (int k = 0; k < (int)m.macroInputs_count; k++) {
+                uint32_t b = m.macroInputs[k].buttonMask;
+                if (b & KICK_MASK) m.macroInputs[k].buttonMask = (b & ~KICK_MASK) | HP;
             }
         }
     }
-    // Venom Boost (Bane): your MK comes out and nothing else happens, unless LT comes out within 5.80s of it:
-    // then MK is pressed for you 5.80s after your MK, and again 5.85s after that. Your own MK while the cycle
-    // runs counts as one of its presses: the timer starts again from it (the last one ends the cycle).
-    // A finished cycle: no new cycle for 8s. Your MK always comes out, with everything.
-    constexpr uint64_t VB_ARM_US = 5800000ULL, VB_GAP_US = 5850000ULL, VB_PRESS_US = 4ULL * FRAME_US;
-    constexpr uint64_t VB_DONE_BLOCK_US = 8000000ULL;
-    enum { VB_IDLE, VB_WAIT_LT, VB_RUN };
-    int vbState = VB_IDLE, vbLeft = 0;
-    bool vbPrevMK = false, vbOut = false, vbPhysMK = false, vbPressing = false;
-    uint64_t vbStart = 0, vbNextAt = 0, vbBlockUntil = 0;
-    void vbReset() { vbState = VB_IDLE; vbOut = false; vbPressing = false; vbBlockUntil = 0; }
-    void vbEnd(uint64_t at) { vbState = VB_IDLE; vbPressing = false; vbBlockUntil = at + VB_DONE_BLOCK_US; }
-    void baneVenom(uint32_t phys, uint64_t now) {
-        vbOut = false;
-        vbPhysMK = baneActive && (phys & MK);
-        if (!baneActive) { vbState = VB_IDLE; vbPrevMK = false; return; }
-        bool rise = vbPhysMK && !vbPrevMK;
-        vbPrevMK = vbPhysMK;
-        if (vbState == VB_WAIT_LT && now - vbStart >= VB_ARM_US) vbState = VB_IDLE;       // no LT: nothing
-        if (rise) {
-            if (vbState == VB_RUN) {                     // your MK counts as one press of the cycle
-                vbPressing = false;
-                if (--vbLeft <= 0) vbEnd(now);
-                else vbNextAt = now + VB_GAP_US;
-            } else if (now >= vbBlockUntil) {
-                vbState = VB_WAIT_LT; vbStart = now;
-            }
-        }
-        if (vbState != VB_RUN || now < vbNextAt) return;
-        if (now < vbNextAt + VB_PRESS_US) { vbOut = true; vbPressing = true; return; }
-        vbPressing = false;                              // a press of the cycle is over
-        if (--vbLeft <= 0) vbEnd(vbNextAt + VB_PRESS_US);
-        else vbNextAt += VB_GAP_US;
-    }
-    void baneSawLT(uint64_t now) {                       // LT came out
-        if (vbState == VB_WAIT_LT && now - vbStart < VB_ARM_US) { vbState = VB_RUN; vbLeft = 2; vbNextAt = vbStart + VB_ARM_US; }
-    }
-    // The pin 20 + Macro 1 (next) / Macro 2 (previous) cycle, in order. Page 1 = Street Fighter,
-    // page 2 (pin 20 + Macro 1 + Macro 2) = Injustice.
-    enum { P_SAGAT, P_LUKE, P_CAMMY, P_JAMIE, P_AKI, P_CHUN, P_INGRID, P_KIM, P_LILY, P_ALEX, P_MANON, P_MAI, P_VIPER,
-           P_BANE, P_COUNT };
-    constexpr int PAGE2_START = P_BANE;
+    // The pin 20 + Macro 1 (next) / Macro 2 (previous) cycle, in order.
+    enum { P_SAGAT, P_LUKE, P_CAMMY, P_JAMIE, P_AKI, P_CHUN, P_INGRID, P_KIM, P_LILY, P_ALEX, P_MANON, P_MAI, P_TERRY, P_VIPER,
+           P_COUNT };
     struct Profile { MacroOptions* opts; int pic; uint32_t ledBase, ledBurn; };   // opts nullptr = stored config
     const Profile PROFILES[P_COUNT] = {
         {&g_sagatOpts,    0,  0xFFEB8C, 0xFF7800},   // Sagat: light yellow / orange
@@ -301,11 +247,9 @@ namespace {
         {&g_gearOnlyOpts, 1,  0x00FF00, 0x004600},   // Alex: green / dark green
         {&g_pinkOpts,     2,  0xFF3CA0, 0x9600FF},   // Manon: pink / purple
         {&g_cammyOpts,    13, 0xFF5A78, 0x808080},   // Mai: coral (orange-pink) / grey
+        {&g_terryOpts,    12, 0xFF7800, 0xFFFFFF},   // Terry: orange / white
         {nullptr,         3,  0xFFEB8C, 0xFF7800},   // Viper (stored config, its own LED code)
-        {&g_baneOpts,     12, 0x00AA00, 0x00AA00},   // Bane: dim green (as dim as Viper's red)
     };
-    int page1Return = P_SAGAT, page2Return = P_BANE, lastSwitchFrom = P_SAGAT;
-    bool singleSwitchHeld = false;
     int  profileIdx = P_SAGAT;
     void setProfileFlags() {            // everything that follows from profileIdx
         int p = profileIdx;
@@ -321,7 +265,7 @@ namespace {
         alexActive   = (p == P_ALEX);
         pinkActive   = (p == P_MANON);
         maiActive    = (p == P_MAI);
-        baneActive   = (p == P_BANE);
+        terryActive  = (p == P_TERRY);
         g_profilePic = PROFILES[p].pic;
         g_ledBase = PROFILES[p].ledBase; g_ledBurn = PROFILES[p].ledBurn; g_ledRainbow = kimActive;
         g_sagatMode = sagatActive;
@@ -470,7 +414,7 @@ namespace {
 
     // Smart start: skip the first direction if it is held / was just released
     int startPosition(const Macro& macro, uint64_t now, bool oppositeSide = false) {
-        if (!isGearMacro(macro) || stepCount(macro) < 2 || baneActive || viperMode || oppositeSide) return 0;   // qc / side-flipping anti-airs: full motion
+        if (!isGearMacro(macro) || stepCount(macro) < 2 || viperMode || oppositeSide) return 0;   // qc / side-flipping anti-airs: full motion
         uint32_t first = macro.macroInputs[0].buttonMask;
         if ((first & ATTACK_MASK) || !(first & DIR_MASK)) return 0;
 
@@ -1568,31 +1512,6 @@ namespace {
         }
         return false;
     }
-    // ---------------- Bane: back + LP, then MP within 8f = back, forward + MP (follows the side).
-    // back + LP, then LP again within 8f (the back LP, back LP, MP combo): no MP macro for 15f from that LP.
-    Eng eBane;
-    bool bnWin = false;
-    uint64_t bnWinAt = 0, bnLockUntil = 0;
-    bool baneProcess(Gamepad* gp, uint64_t now, bool macroBusy) {
-        Eng& e = eBane;
-        e.read(gp, 0, now, 0);
-        if (V.playing && runSeq(gp, now, e.prel)) return true;
-        uint32_t r = e.physRise;
-        if (bnWin && now - bnWinAt > 8ULL * FRAME_US) bnWin = false;
-        if ((r & MP) && bnWin && now >= bnLockUntil && !macroBusy) {
-            bnWin = false;
-            V.suppress |= MP;                            // your MP comes out with the forward
-            vClear();
-            vPush(B_, 0, randomRange(F10(12), F10(22)));
-            vPush(F_, MP, F10(24));
-            return play(gp, now, e.prel);
-        }
-        if (r & LP) {
-            if (bnWin) { bnWin = false; bnLockUntil = now + 15ULL * FRAME_US; }
-            else if (e.prel == B_) { bnWin = true; bnWinAt = now; }
-        }
-        return false;
-    }
     // ---------------- Cammy: diagonal jump, then a kick within 25f of the jump = qcb + that kick
     // (another kick within 2f of the first = OD, both kicks); Macro 3 = qcf qcf + P, Macro 4 = qcb qcb + P
     Eng eCammy;
@@ -1650,22 +1569,6 @@ namespace {
             if (dk && !(dk == LK && (phys & LP)) && e.jumped(now, 25)) return e.startAir(gp, now, dk, -e.jumpDir);
         }
         if (afbFire(phys)) {                        // pin 21: anti-fireball (Cammy qcb + punch, Jamie qcf + kick)
-            e.air = false;
-            return play(gp, now, e.prel);
-        }
-        if (!jamieActive && (e.rise & (m1 | m2)) && gearMask[0] == LP && !(phys & ATTACK_MASK)) {
-            seqAirThrow((e.rise & m1) != 0);
-            e.air = false;
-            return play(gp, now, e.prel);
-        }
-        if (!jamieActive && (e.rise & (m1 | m2)) && gearMask[0] == MP && !(phys & ATTACK_MASK)) {
-            // Cammy MP anti-air (fixed on screen, Macro 1 back = ←, Macro 2 back = →): back + MP 1.5–3f, back + HK
-            bool left = (e.rise & m1) != 0;
-            aaSide(left);
-            uint8_t back = (left == V.facingRight) ? RB : RF;
-            vClear();
-            vPush(back, MP, randomRange(F10(15), F10(30)));
-            vPush(back, HK, F10(24));
             e.air = false;
             return play(gp, now, e.prel);
         }
@@ -2086,12 +1989,7 @@ namespace {
     }
     struct XTurboGuard {
         Gamepad* gp; uint64_t now; bool physX;
-        ~XTurboGuard() {
-            if (!baneActive) { applyXTurbo(gp, now, physX); return; }
-            if (gp->state.buttons & XBTN) gp->state.buttons = (gp->state.buttons & ~XBTN) | GAMEPAD_MASK_L1;   // Bane: X = LB
-            if (vbOut || vbPhysMK) gp->state.buttons |= MK;   // your MK always comes out
-            if (gp->state.buttons & GAMEPAD_MASK_L2) baneSawLT(now);
-        }
+        ~XTurboGuard() { applyXTurbo(gp, now, physX); }
     };
 
     // Returns true when it owns the output this poll.
@@ -2109,7 +2007,7 @@ namespace {
         if (g_sagatBurnout) {
             gp->state.buttons &= ~XBTN;           // X never reaches the game in burnout
             if (xRising && !macroBusy) {
-                seqSagatLevel1(pinkActive || alexActive || cammyActive || maiActive || akiActive || ingridActive || kimActive, lilyActive); startSeq(now, 0, 0);
+                seqSagatLevel1(pinkActive || alexActive || cammyActive || maiActive || terryActive || akiActive || ingridActive || kimActive, lilyActive); startSeq(now, 0, 0);
                 armSpamFromSeq(0, true);
                 if (runSeq(gp, now, toRel(gp->state.dpad))) return true;
             }
@@ -2170,7 +2068,7 @@ void InputMacro::setup() {
     buildSagatOptions();
     buildPinkOptions();
     buildCammyOptions();
-    buildBaneOptions();
+    buildTerryOptions();
     buildEngineOptions();
     profileIdx = P_SAGAT;               // power-up in the built-in Sagat set
     setProfileFlags();
@@ -2313,7 +2211,7 @@ void InputMacro::runCurrentMacro() {
     Macro& macro = inputMacroOptions->macroList[macroPosition];
 
     // Stop Macro if released (ON HOLD REPEAT), except supers which always finish on a single press
-    bool isSuperRun = !baneActive && (isSuperMacro(macro) || (viperMode && (macroPosition == 2 || macroPosition == 3)));
+    bool isSuperRun = isSuperMacro(macro) || (viperMode && (macroPosition == 2 || macroPosition == 3));
     if (inputMacroOptions->macroList[macroPosition].macroType == ON_HOLD_REPEAT &&
             !isMacroTriggerHeld && !isSuperRun) {
         reset();
@@ -2349,7 +2247,7 @@ void InputMacro::runCurrentMacro() {
 
         if ((int)macroInputPosition >= stepCount(macro)) {
             if ( macro.macroType == ON_PRESS || (viperMode && (macroPosition == 2 || macroPosition == 3)) ) {
-                if (!baneActive && (isSuperMacro(macro) || viperMode) &&
+                if ((isSuperMacro(macro) || viperMode) &&
                         (macroPosition == 2 || macroPosition == 3)) {   // CUSTOM: super spam while held (all SF profiles incl. Viper)
                     uint32_t a = 0; uint8_t d = 0;
                     for (int k = stepCount(macro) - 1; k >= 0; k--) {
@@ -2429,7 +2327,6 @@ void InputMacro::preprocess()
     Gamepad * gamepad = Storage::getInstance().GetGamepad();
     uint64_t now = getMicro();
     XTurboGuard xturbo{gamepad, now, (gamepad->state.buttons & XBTN) != 0};   // applied on every exit
-    baneVenom(gamepad->state.buttons, now);
 
     // CUSTOM: pin 20 turns all macros on/off
     {
@@ -2444,23 +2341,9 @@ void InputMacro::preprocess()
         if (t && !prevTogglePin) togglePinCombo = false;
         bool m2 = macroPinMasks[1] && (gamepad->debouncedGpio & macroPinMasks[1]);
         bool comboNext = t && m1 && !prevComboMacro1, comboPrev = t && m2 && !prevComboMacro2;
-        bool comboPage = t && m1 && m2 && (comboNext || comboPrev);
-        if (!m1 && !m2) singleSwitchHeld = false;
         if (comboNext || comboPrev) {
-            // pin 20 held + Macro 1: next profile; pin 20 held + Macro 2: previous profile (on this page)
-            // pin 20 held + Macro 1 + Macro 2: the other page, back on the profile you left there
-            int target;
-            if (comboPage) {
-                int from = singleSwitchHeld ? lastSwitchFrom : profileIdx;   // undo the switch the first button made
-                singleSwitchHeld = false;
-                if (from >= PAGE2_START) { page2Return = from; target = page1Return; }
-                else                     { page1Return = from; target = page2Return; }
-            } else {
-                int lo = profileIdx >= PAGE2_START ? PAGE2_START : 0;
-                int n  = profileIdx >= PAGE2_START ? P_COUNT - PAGE2_START : PAGE2_START;
-                lastSwitchFrom = profileIdx; singleSwitchHeld = true;
-                target = lo + (profileIdx - lo + (comboNext ? 1 : n - 1)) % n;
-            }
+            // pin 20 held + Macro 1: next profile; pin 20 held + Macro 2: previous profile
+            int target = (profileIdx + (comboNext ? 1 : P_COUNT - 1)) % P_COUNT;
             togglePinCombo = true;
             reset();
             viperReset();
@@ -2468,7 +2351,6 @@ void InputMacro::preprocess()
             spamReset();
             profileIdx = target;
             setProfileFlags();
-            vbReset();
             eKim.air = false; eKim.jumpAt = 0; kimGear = HP;
             eChun.air = false; eChun.jumpAt = 0; chunGear = MK; chunHPAt = 0; chunHPFireAt = 0; chunHKAt = 0; chunCrMKAt = 0;
             akiHKAt = 0; ingridGear = LK;
@@ -2537,12 +2419,10 @@ void InputMacro::preprocess()
     trackDirections(gamepad->state.dpad, now);
 
     // CUSTOM: super spam (all Street Fighter profiles incl. Viper) owns the output while it repeats
-    if (!baneActive) {
-        if (spamProcess(gamepad, now, isMacroRunning)) {
-            prevMacroInputPressed = true;
-            if (g_sagatBurnout || (viperMode && V.burnout)) gamepad->state.buttons &= ~XBTN;
-            return;
-        }
+    if (spamProcess(gamepad, now, isMacroRunning)) {
+        prevMacroInputPressed = true;
+        if (g_sagatBurnout || (viperMode && V.burnout)) gamepad->state.buttons &= ~XBTN;
+        return;
     }
 
     // CUSTOM: Viper engine (runs first, owns the output while a Viper move plays)
@@ -2597,13 +2477,6 @@ void InputMacro::preprocess()
         }
         gamepad->state.buttons &= ~V.suppress;   // the LP dive kick stays hidden until released
     }
-    if (baneActive) {
-        if (baneProcess(gamepad, now, isMacroRunning)) {
-            prevMacroInputPressed = true;
-            return;
-        }
-        gamepad->state.buttons &= ~V.suppress;
-    }
     if (lilyActive) {
         if (lilyProcess(gamepad, now, macroPinMasks[4], macroPinMasks[5], macroPinMasks[2], macroPinMasks[3], isMacroRunning)) {
             prevMacroInputPressed = true;
@@ -2611,7 +2484,7 @@ void InputMacro::preprocess()
         }
         gamepad->state.buttons &= ~V.suppress;   // OD punch stays hidden until released
     }
-    if (sagatActive && !baneActive) {
+    if (sagatActive) {
         if (sagatProcess(gamepad, now, turboPinMask, isMacroRunning)) {
             prevMacroInputPressed = true;
             return;
@@ -2624,7 +2497,7 @@ void InputMacro::preprocess()
     gamepad->state.buttons &= ~gearSwallow;
 
     // CUSTOM: gear selection (attack held, then G macro = instant gear)
-    uint32_t attackHeld = gamepad->state.buttons & ATTACK_MASK & ~(baneActive ? MK : 0u);   // Bane: MK is never a gear, the macro runs with it
+    uint32_t attackHeld = gamepad->state.buttons & ATTACK_MASK;
     Mask_t allPins = gamepad->debouncedGpio;
 
     if (gearPendingMacro >= 0) {
@@ -2655,9 +2528,7 @@ void InputMacro::preprocess()
         bool gearOk = popcount32(attackHeld) == 1
             && !(alexActive && (attackHeld & PUNCH_MASK))
             && !(jamieActive && (attackHeld & PUNCH_MASK))
-            && !(cammyActive && !jamieActive && attackHeld == HP)
-            && !(maiActive && (attackHeld & (MP | HP)))
-            && !(baneActive && !(attackHeld & (LP | MP)));
+            && !(maiActive && (attackHeld & (MP | HP)));
         if (gearOk) {
             for (int i = 0; i < MAX_MACRO_LIMIT; i++)
                 if (isGearMacro(inputMacroOptions->macroList[i])) gearMask[i] = attackHeld;
