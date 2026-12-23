@@ -2277,6 +2277,15 @@ void InputMacro::runCurrentMacro() {
     if (isGearMacro(macro) && gearMask[macroPosition] && (buttonMask & ATTACK_MASK)) {
         buttonMask = (buttonMask & ~ATTACK_MASK) | gearMask[macroPosition];
     }
+    // CUSTOM: Sagat, Cammy, Terry OD DP (Macro 5/6) follows the DP gear type (punch <-> kick)
+    if ((profileIdx == P_SAGAT || profileIdx == P_CAMMY || profileIdx == P_TERRY) &&
+            (macroPosition == 4 || macroPosition == 5) && (buttonMask & ATTACK_MASK)) {
+        uint32_t g = gearMask[0] ? gearMask[0] : gearMask[1];
+        if (g) {
+            uint32_t od = (g & KICK_MASK) ? (LK | HK) : (LP | HP);
+            buttonMask = (buttonMask & ~ATTACK_MASK) | od;
+        }
+    }
     if (isSuperMacro(macro) && (buttonMask & ATTACK_MASK)) {   // supers: random light / heavy
         uint32_t a = buttonMask & ATTACK_MASK;
         uint32_t nb = (a & KICK_MASK) ? (superLight ? LK : HK) : (superLight ? LP : HP);
