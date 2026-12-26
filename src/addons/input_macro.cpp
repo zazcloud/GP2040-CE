@@ -50,7 +50,6 @@ volatile bool g_p27DashMode      = false;   // pin 27 + HK mode: false = ↓ + H
 namespace {
     // ---------------------------------------------------------------- tunables
     constexpr uint32_t FRAME_US        = 16667;           // 1 frame at 60fps
-    constexpr uint64_t GEAR_HOLD_US    = 1000000;         // 1 second
     constexpr uint64_t SKIP_WINDOW_US  = 6 * FRAME_US;    // smart-start window
 
     // Frames -> microseconds (x10 to allow one decimal: F10(12) = 1.2 frames)
@@ -73,7 +72,6 @@ namespace {
     constexpr uint32_t BTN_MIN_US      = F10(20);
     constexpr uint32_t BTN_MAX_US      = F10(60);
     constexpr int      SUPER_FAST_COUNT = 4;              // arrows forced under 2f
-    constexpr int      VIPER_FAST_PCT   = 70;             // % of arrows under 2f
 
     // Human error
     constexpr uint32_t HE_MIN_US       = F10(20);
@@ -81,18 +79,7 @@ namespace {
     constexpr uint32_t HE_KEEP_US      = F10(12);
 
     // Viper
-    constexpr uint32_t V_ARROW_MIN     = F10(12);
-    constexpr uint32_t V_ARROW_MAX     = F10(35);
-    constexpr uint64_t V_JUMP_LOCK_US  = 43ULL * FRAME_US;
-    constexpr uint32_t V_WIN_MK_MIN    = F10(200);          // MK held (N or ↓) 20-24f = MK window
-    constexpr uint32_t V_WIN_MK_MAX    = F10(240);
     constexpr uint64_t V_WIN_HK_US     = 12ULL * FRAME_US;
-    constexpr uint64_t V_WIN_LOOP_US   = 36ULL * FRAME_US;  // after a seismo: hold → + punch, 36f max
-    constexpr uint64_t V_NO_CANCEL_US  = 10ULL * FRAME_US;  // loop ran out: 10f with no cancels
-    constexpr uint64_t V_CHP_PUNCH_US  = 10ULL * FRAME_US;  // punch within 10f of cr.HP -> plain seismo
-    constexpr uint64_t V_WIN_LV2_US    = 20ULL * FRAME_US;
-    constexpr uint64_t V_CHORD_US      = 2ULL * FRAME_US;  // parry / DI guard after a trigger
-    constexpr uint64_t V_CHORD_WIN_US  = 3ULL * FRAME_US;  // window presses: 3f to catch 2 buttons (OD)
     constexpr uint64_t V_SEISMO_BTN_US = 4ULL * FRAME_US;  // punch within 4f of last arrow
     constexpr uint64_t V_MOTION_US     = 20ULL * FRAME_US; // whole DP motion must be this recent
     constexpr uint64_t V_SPECIAL_US    = 10ULL * FRAME_US; // down input this recent = special move
@@ -135,12 +122,34 @@ namespace {
 
     uint64_t dirLastHeld[4] = {0, 0, 0, 0};      // U, D, L, R (physical)
 
-    int      gearPendingMacro = -1;
-    uint32_t gearPendingMask  = 0;
-    uint64_t gearPendingStart = 0;
-    bool     gearArmed        = false;
-
     bool viperMode = false;
+
+    // Isolated physical-stick SOCD (U+D = neutral, L+R = last input wins),
+    // updated once per poll so macro outputs can never corrupt physical lastLR.
+    uint8_t physLastLR = 0;
+    uint8_t physClean = 0;
+    uint8_t cleanPhysStick(uint8_t raw) {
+        uint8_t d = 0;
+        uint8_t ud = raw & (GAMEPAD_MASK_UP | GAMEPAD_MASK_DOWN);
+        if (ud == GAMEPAD_MASK_UP || ud == GAMEPAD_MASK_DOWN) d |= ud;
+        uint8_t lr = raw & (GAMEPAD_MASK_LEFT | GAMEPAD_MASK_RIGHT);
+        if (lr == (GAMEPAD_MASK_LEFT | GAMEPAD_MASK_RIGHT)) {
+            if (physLastLR == GAMEPAD_MASK_LEFT) d |= GAMEPAD_MASK_RIGHT;
+            else if (physLastLR == GAMEPAD_MASK_RIGHT) d |= GAMEPAD_MASK_LEFT;
+        } else {
+            physLastLR = lr;
+            d |= lr;
+        }
+        return d;
+    }
+
+    // Cached GPIO action masks (refreshed in mapMacroPins / reinit)
+    uint32_t pin20BtnMask = 0;
+    uint32_t pin21BtnMask = 0;
+    uint8_t  pin21DpadMask = 0;
+    uint32_t pin27BtnMask = 0;
+    uint8_t  pin27DpadMask = 0;
+    uint32_t cachedM5Pin = 0, cachedM6Pin = 0;
 
     // Macro on/off button: GPIO pin 20 (keep it mapped to any button, e.g. A1;
     // that button is not sent to the game). Macros start ON after every power-up.
@@ -148,8 +157,8 @@ namespace {
     bool macrosOn = true;
     bool prevTogglePin = false;
 
-    // CUSTOM: Sagat macro set (from final.gp2040), built into the firmware
-    MacroOptions g_sagatOpts;
+    // CUSTOM: single active built-in MacroOptions (built on profile switch, saves ~25 KB SRAM)
+    MacroOptions g_activeOpts;
     struct SagatStep  { uint32_t mask, dur; };          // dur in microseconds, no wait after any step
     struct SagatMacro { const char* label; uint8_t n; SagatStep s[6]; };
     const SagatMacro SAGAT_MACROS[6] = {
@@ -160,8 +169,10 @@ namespace {
         {"dp right o",   3, {{524288u, 26664u}, {655360u, 23332u}, {525344u, 39996u}}},
         {"dp left oo",   3, {{262144u, 39996u}, {393216u, 23330u}, {263200u, 56662u}}},
     };
-    void buildSagatOptions() {
-        MacroOptions& o = g_sagatOpts;
+    enum OptsKind { OPT_STORED, OPT_SAGAT, OPT_CAMMY, OPT_TERRY, OPT_PINK, OPT_GEAR_ONLY, OPT_ENGINE };
+    void buildProfileOptions(OptsKind kind) {
+        if (kind == OPT_STORED) return;
+        MacroOptions& o = g_activeOpts;
         memset(&o, 0, sizeof(o));
         o.has_enabled = true; o.enabled = true; o.macroList_count = 6;
         for (int i = 0; i < 6; i++) {
@@ -179,6 +190,42 @@ namespace {
                 in.has_waitDuration = true; in.waitDuration = 0;
             }
         }
+        if (kind == OPT_ENGINE) {
+            for (int i = 0; i < 6; i++) o.macroList[i].enabled = false;
+        } else if (kind == OPT_GEAR_ONLY) {
+            for (int i = 2; i < 6; i++) o.macroList[i].enabled = false;
+        } else if (kind == OPT_CAMMY) {
+            o.macroList[2].enabled = false;   // supers run by the Cammy engine
+            o.macroList[3].enabled = false;
+            for (int i = 4; i < 6; i++) {     // OD DP: two kicks instead of two punches
+                Macro& m = o.macroList[i];
+                for (int k = 0; k < (int)m.macroInputs_count; k++) {
+                    uint32_t b = m.macroInputs[k].buttonMask, out = b & ~(LP | MP | HP);
+                    if (b & LP) out |= LK;
+                    if (b & MP) out |= MK;
+                    if (b & HP) out |= HK;
+                    m.macroInputs[k].buttonMask = out;
+                }
+            }
+        } else if (kind == OPT_TERRY) {
+            // Supers swapped relative to Sagat: Macro 3/4 end with punch (LP / HP random) instead of kick
+            for (int i = 2; i < 4; i++) {
+                Macro& m = o.macroList[i];
+                for (int k = 0; k < (int)m.macroInputs_count; k++) {
+                    uint32_t b = m.macroInputs[k].buttonMask;
+                    if (b & KICK_MASK) m.macroInputs[k].buttonMask = (b & ~KICK_MASK) | HP;
+                }
+            }
+        } else if (kind == OPT_PINK) {
+            // Macro 1/2 (gear) and 5/6 (command grab) are run by the pink engine; supers swapped (M3 left, M4 right)
+            o.macroList[0].enabled = false;
+            o.macroList[1].enabled = false;
+            o.macroList[4].enabled = false;
+            o.macroList[5].enabled = false;
+            Macro tmp = o.macroList[2];
+            o.macroList[2] = o.macroList[3];
+            o.macroList[3] = tmp;
+        }
     }
     bool sagatActive = false;       // a built-in profile (Sagat or pink) is active
     bool pinkActive = false;        // Manon profile
@@ -193,62 +240,25 @@ namespace {
     bool kimActive = false;         // Kimberly profile (anti-air gear, air qcf punch / qcb kick; all six macros run by kimProcess)
     bool maiActive = false;         // Mai profile (kick DP gear + LP air throw, air qcb LP dive 33f, qcbqcb/qcfqcf punch supers, kick OD DP)
     bool terryActive = false;       // Terry profile (Sagat set, supers swapped: M3/4 = punch supers, burnout X = kick super)
-    MacroOptions g_pinkOpts;        // Manon
-    MacroOptions g_cammyOpts;       // Cammy, Jamie, Mai
-    MacroOptions g_terryOpts;       // Terry: Sagat DP gear & punch OD DP, punch supers on M3/4
-    MacroOptions g_gearOnlyOpts;    // Lily, Alex: Sagat gear on Macro 1/2, Macro 3-6 run by the engine
-    MacroOptions g_engineOpts;      // Aki, Chun-Li, Ingrid, Kimberly: all six macros run by the engine
-    void buildEngineOptions() {
-        g_engineOpts = g_sagatOpts;
-        for (int i = 0; i < 6; i++) g_engineOpts.macroList[i].enabled = false;
-        g_gearOnlyOpts = g_sagatOpts;
-        for (int i = 2; i < 6; i++) g_gearOnlyOpts.macroList[i].enabled = false;
-    }
-    void buildCammyOptions() {
-        g_cammyOpts = g_sagatOpts;
-        g_cammyOpts.macroList[2].enabled = false;   // supers run by the Cammy engine
-        g_cammyOpts.macroList[3].enabled = false;
-        for (int i = 4; i < 6; i++) {               // OD DP: two kicks instead of two punches
-            Macro& m = g_cammyOpts.macroList[i];
-            for (int k = 0; k < (int)m.macroInputs_count; k++) {
-                uint32_t b = m.macroInputs[k].buttonMask, o = b & ~(LP | MP | HP);
-                if (b & LP) o |= LK;
-                if (b & MP) o |= MK;
-                if (b & HP) o |= HK;
-                m.macroInputs[k].buttonMask = o;
-            }
-        }
-    }
-    void buildTerryOptions() {
-        g_terryOpts = g_sagatOpts;
-        // Supers swapped relative to Sagat: Macro 3/4 end with punch (LP / HP random) instead of kick
-        for (int i = 2; i < 4; i++) {
-            Macro& m = g_terryOpts.macroList[i];
-            for (int k = 0; k < (int)m.macroInputs_count; k++) {
-                uint32_t b = m.macroInputs[k].buttonMask;
-                if (b & KICK_MASK) m.macroInputs[k].buttonMask = (b & ~KICK_MASK) | HP;
-            }
-        }
-    }
     // The pin 20 + Macro 1 (next) / Macro 2 (previous) cycle, in order.
     enum { P_SAGAT, P_LUKE, P_CAMMY, P_JAMIE, P_AKI, P_CHUN, P_INGRID, P_KIM, P_LILY, P_ALEX, P_MANON, P_MAI, P_TERRY, P_VIPER,
            P_COUNT };
-    struct Profile { MacroOptions* opts; int pic; uint32_t ledBase, ledBurn; };   // opts nullptr = stored config
+    struct Profile { OptsKind optsKind; int pic; uint32_t ledBase, ledBurn; };
     const Profile PROFILES[P_COUNT] = {
-        {&g_sagatOpts,    0,  0xFFEB8C, 0xFF7800},   // Sagat: light yellow / orange
-        {&g_sagatOpts,    4,  0x5AC8FF, 0x001EFF},   // Luke: light blue / blue
-        {&g_cammyOpts,    6,  0x00FFFF, 0x00506E},   // Cammy: cyan
-        {&g_cammyOpts,    11, 0x808080, 0xFFDC00},   // Jamie: grey / yellow
-        {&g_engineOpts,   7,  0xAA3CFF, 0x46006E},   // Aki: purple
-        {&g_engineOpts,   8,  0x87CEFA, 0x003CFF},   // Chun-Li: sky blue / blue
-        {&g_engineOpts,   9,  0xB57EDC, 0xE6D7FF},   // Ingrid: lavender / pale lavender
-        {&g_engineOpts,   10, 0xFFEB8C, 0x808080},   // Kimberly: rainbow / grey
-        {&g_gearOnlyOpts, 5,  0x0ABAB5, 0x005F5A},   // Lily: tiffany
-        {&g_gearOnlyOpts, 1,  0x00FF00, 0x004600},   // Alex: green / dark green
-        {&g_pinkOpts,     2,  0xFF3CA0, 0x9600FF},   // Manon: pink / purple
-        {&g_cammyOpts,    13, 0xFF5A78, 0x808080},   // Mai: coral (orange-pink) / grey
-        {&g_terryOpts,    12, 0xFF7800, 0xFFFFFF},   // Terry: orange / white
-        {nullptr,         3,  0xFFEB8C, 0xFF7800},   // Viper (stored config, its own LED code)
+        {OPT_SAGAT,     0,  0xFFEB8C, 0xFF7800},   // Sagat: light yellow / orange
+        {OPT_SAGAT,     4,  0x5AC8FF, 0x001EFF},   // Luke: light blue / blue
+        {OPT_CAMMY,     6,  0x00FFFF, 0x00506E},   // Cammy: cyan
+        {OPT_CAMMY,     11, 0x808080, 0xFFDC00},   // Jamie: grey / yellow
+        {OPT_ENGINE,    7,  0xAA3CFF, 0x46006E},   // Aki: purple
+        {OPT_ENGINE,    8,  0x87CEFA, 0x003CFF},   // Chun-Li: sky blue / blue
+        {OPT_ENGINE,    9,  0xB57EDC, 0xE6D7FF},   // Ingrid: lavender / pale lavender
+        {OPT_ENGINE,    10, 0xFFEB8C, 0x808080},   // Kimberly: rainbow / grey
+        {OPT_GEAR_ONLY, 5,  0x0ABAB5, 0x005F5A},   // Lily: tiffany
+        {OPT_GEAR_ONLY, 1,  0x00FF00, 0x004600},   // Alex: green / dark green
+        {OPT_PINK,      2,  0xFF3CA0, 0x9600FF},   // Manon: pink / purple
+        {OPT_CAMMY,     13, 0xFF5A78, 0x808080},   // Mai: coral (orange-pink) / grey
+        {OPT_TERRY,     12, 0xFF7800, 0xFFFFFF},   // Terry: orange / white
+        {OPT_STORED,    3,  0xFFEB8C, 0xFF7800},   // Viper (stored config, its own LED code)
     };
     int  profileIdx = P_SAGAT;
     void setProfileFlags() {            // everything that follows from profileIdx
@@ -270,17 +280,7 @@ namespace {
         g_ledBase = PROFILES[p].ledBase; g_ledBurn = PROFILES[p].ledBurn; g_ledRainbow = kimActive;
         g_sagatMode = sagatActive;
     }
-    void buildPinkOptions() {
-        g_pinkOpts = g_sagatOpts;
-        // Macro 1/2 (gear) and 5/6 (command grab) are run by the pink engine, not as plain macros
-        g_pinkOpts.macroList[0].enabled = false;
-        g_pinkOpts.macroList[1].enabled = false;
-        g_pinkOpts.macroList[4].enabled = false;
-        g_pinkOpts.macroList[5].enabled = false;
-        // supers swapped: Macro 3 = Sagat's left super, Macro 4 = Sagat's right super
-        g_pinkOpts.macroList[2] = g_sagatOpts.macroList[3];
-        g_pinkOpts.macroList[3] = g_sagatOpts.macroList[2];
-    }
+    void updateLedGlobals();
     uint32_t gearSwallow = 0;
     bool superLight = false;        // this super ends with the light (true) or heavy button
     uint32_t turboPinMask = 0;
@@ -443,11 +443,6 @@ namespace {
     constexpr uint8_t N_ = 0, U_ = RU, D_ = RD, F_ = RF, B_ = RB;
     constexpr uint8_t DF = RD | RF, DB = RD | RB, UF = RU | RF, UB = RU | RB;
 
-    constexpr uint8_t FL_ABORT_FWD = 1;   // step aborts if the player holds forward
-    constexpr uint8_t FL_OPEN_LOOP = 2;   // seismo loop window starts at this step
-    constexpr uint8_t FL_JUMP      = 4;   // character leaves the ground here (lock after this step)
-    constexpr uint8_t FL_LOCK      = 8;   // jump lock starts at the start of this step
-    constexpr uint8_t FL_BACK      = 16;  // loop opened here can be released with ← (seismo after MK)
     constexpr uint8_t FL_USER_DIR  = 32;  // the stick stays the user's during this step (buttons still ours)
     constexpr uint8_t FL_OWN_CUT   = 64;  // this step sets its own early arrow release (heCut), not the general rule
     constexpr uint8_t FL_SEISMO    = 128; // the seismo punch: the 20f seismo window opens when this step starts
@@ -468,7 +463,6 @@ namespace {
         }
     };
     constexpr uint32_t VIPER_CANCEL_BTNS = HP | MK;         // buttons that start a cancel (HP double press, MK window)
-    constexpr uint32_t CHUN_CANCEL_BTNS  = HP | MP | HK;
 
     struct VState {
         bool facingRight = true;
@@ -493,10 +487,6 @@ namespace {
         uint64_t winLen = 0;          // MK window: 10f standing, 12f crouching
         uint32_t winPick = 0;
         bool burnSeq = false;         // the sequence playing is a burning kick
-        bool mkSzSeq = false;         // the sequence playing is the seismo of the MK window
-        bool szMK = false;            // the open seismo window comes from the MK window's seismo
-        uint64_t hkMPAt = 0, hkHPAt = 0; // HK window: chord timestamps for MP + HP together
-        int      hkAASide = 0;        // HK window: +1 Macro 1 / -1 Macro 2 pressed (0 = MP+HP OD)
         uint8_t  prevClean = 0;       // previous SOCD-cleaned stick (for Viper diagonal jump dive)
         int      jumpDir = 0;         // +1 jumped ↗, -1 jumped ↖ (on screen)
         uint64_t jumpAt = 0, airAt = 0;
@@ -505,7 +495,7 @@ namespace {
         uint64_t szDelaySeq = 0;      // the playing sequence's seismo: its window opens this much later (game delay)
         uint64_t szBurnExtra = 0;     // extra burn wait on current W_SZ (+3f for raw seismo -> 21f; 0 for combos)
         uint64_t crHPAt = 0;          // your last crouching HP: a seismo of yours soon after it comes out late in the game
-        uint64_t crMPAt = 0;          // your last crouching MP: a seismo of yours within 20f of it comes out OD
+        uint64_t crMPAt = 0;          // your last crouching MP: a seismo of yours within 27f of it comes out OD
         uint32_t odPunch = 0, odExtra = 0;   // OD seismo: the extra punch is added while you hold odPunch
         uint64_t burnLockUntil = 0;   // 70f after a burning kick: no button-combo macros (cancels, windows, burnout X)
 
@@ -523,12 +513,11 @@ namespace {
     } V;
     uint32_t freeOwnedPins = 0;                      // macro-button presses owned by an engine: no plain macro until released
 
-    uint32_t vArrow() { return randomRange(V_ARROW_MIN, V_ARROW_MAX); }
     uint32_t vBtn()   { return randomRange(BTN_MIN_US, BTN_MAX_US); }
 
-    void vClear() { V.seqLen = 0; V.mkSzSeq = false; V.szDelaySeq = 0; }
+    void vClear() { V.seqLen = 0; V.szDelaySeq = 0; }
     // every Macro 1 / 2 is an anti-air and sets the side: Macro 1 -> facing right, Macro 2 -> facing left
-    void aaSide(bool right) { V.facingRight = right; g_viperFacingRight = right; }
+    void aaSide(bool right) { V.facingRight = right; g_viperFacingRight = right; updateLedGlobals(); }
     void vPush(uint8_t dir, uint32_t btn, uint32_t dur, uint8_t flags = 0) {
         if (V.seqLen >= 16) return;
         V.seq[V.seqLen++] = {dir, btn, dur, 0, flags};
@@ -628,18 +617,6 @@ namespace {
         vPush(N_, punches, F10(50), FL_SEISMO);
         V.szDelaySeq = 27ULL * FRAME_US;              // keep 27f delay unchanged
     }
-    // Burning kick after the MK window's seismo (any kick): ↓ 3f, ↗ 3f, ↑ 2f, ↓ 3f, ↘ 3f, → 2f, → + kick 5f
-    void seqMKSzBurn(uint32_t kick) {
-        vClear();
-        vPush(D_, 0, F10(30));
-        vPush(UF, 0, F10(30));
-        vPush(U_, 0, F10(20));
-        vPush(D_, 0, F10(30));
-        vPush(DF, 0, F10(30));
-        vPush(F_, 0, F10(20));
-        vPush(F_, kick, F10(50));
-        V.burnSeq = true;
-    }
     // Burning kick (fixed): ↓ 3f, ↘ 2f, → 2f, ↗ 5f, N + kick 5f.
     // If triggered late inside the extended seismo window, trims lateUs off ↓ / ↘ / → / ↗ (min 1.2f each).
     void seqBurnKick(uint32_t kick, uint64_t lateUs = 0) {
@@ -713,7 +690,6 @@ namespace {
         vPush(lastDir, btn, dur);
     }
     void seqLevel1() { superArrowsAndFinish({D_, DF, F_, D_, DF}, F_, coin() ? LK : HK); }
-    void seqLevel2() { superArrowsAndFinish({D_, DB, B_, D_, DB}, B_, coin() ? LP : HP); }
     // Level 1 fixed on screen (Macro 5 / 6, like Aki): h = +1 -> ↓ ↘ → ↓ ↘ →, h = -1 -> ↓ ↙ ← ↓ ↙ ←, + LK / HK
     void seqLevel1Screen(int h) {
         bool fwd = (h > 0) == V.facingRight;
@@ -731,7 +707,7 @@ namespace {
         V.seqPos = 0;
         V.stepStart = now;
         if (V.playing && (V.seq[0].flags & FL_SEISMO)) {
-            V.win = W_SZ; V.winAt = now + V.szDelaySeq; V.winPick = 0; V.szMK = V.mkSzSeq; V.szBurnExtra = 0;
+            V.win = W_SZ; V.winAt = now + V.szDelaySeq; V.winPick = 0; V.szBurnExtra = 0;
         }
         for (int i = 0; i < V.seqLen; i++) if (!(V.seq[i].flags & FL_OWN_CUT)) V.seq[i].heCut = 0;
         for (int i = V.seqLen - 1; i >= 0; i--) {       // early arrow release on the last arrow + button step
@@ -758,7 +734,7 @@ namespace {
                 return false;
             }
             if (V.seq[V.seqPos].flags & FL_SEISMO) {    // the seismo punch comes out now: its 17f window opens
-                V.win = W_SZ; V.winAt = V.stepStart + V.szDelaySeq; V.winPick = 0; V.szMK = V.mkSzSeq; V.szBurnExtra = 0;
+                V.win = W_SZ; V.winAt = V.stepStart + V.szDelaySeq; V.winPick = 0; V.szBurnExtra = 0;
             }
         }
         if (!V.playing) return false;
@@ -798,7 +774,7 @@ namespace {
         V.playing = false; V.win = W_NONE; V.winPick = 0; V.suppress = 0;
         V.hpAt = 0; V.hpFireAt = 0; V.jumpGuard = JumpGuard();
         V.burnSeq = false; V.burnLockUntil = 0; V.crMPAt = 0; V.crHPAt = 0; V.odPunch = 0; V.odExtra = 0;
-        V.hkMPAt = 0; V.hkHPAt = 0; V.hkAASide = 0; V.szBurnExtra = 0;
+        V.szBurnExtra = 0;
         V.air = false; V.jumpAt = 0; V.jumpDir = 0; V.prevClean = 0;
     }
     // Returns true when the Viper engine owns the output this poll.
@@ -846,7 +822,7 @@ namespace {
 
         // ---- open window: remember the first button, start its cancel when the window ends
         if (otherMacroBusy && V.win != W_NONE) { V.win = W_NONE; V.winPick = 0; }   // a Macro 1-4 press closes the window
-        if (V.win == W_SZ && !V.szMK && !V.winPick && (rising & (LK | MK))) {
+        if (V.win == W_SZ && !V.winPick && (rising & (LK | MK))) {
             V.win = W_NONE;                       // LK / MK in the seismo window: the hold lets go, the kick goes out
         }
         if (V.win != W_NONE) {
@@ -882,7 +858,7 @@ namespace {
                 }
             } else {
                 // MK window: kicks only (burning kick). Seismo window (on-time <=17f): punches and HK
-                uint32_t accept = V.win == W_MK ? KICK_MASK : (V.szMK ? ATTACK_MASK : (PUNCH_MASK | HK));
+                uint32_t accept = V.win == W_MK ? KICK_MASK : (PUNCH_MASK | HK);
                 uint32_t want = rising & accept;
                 if (want && !V.winPick) V.winPick = pickOne(want);
                 V.suppress |= want;               // window presses never reach the game
@@ -894,18 +870,16 @@ namespace {
                                : !V.winPick ? (V_WIN_SZ_LATE_US + V.szBurnExtra)
                                : (V.winPick & KICK_MASK) ? (V_WIN_SZ_BURN_US + V.szBurnExtra) : V_WIN_SZ_US;
                 if (now >= V.winAt + endUs) {
-                    VWin w = V.win; uint32_t b = V.winPick; int aaSidePick = V.hkAASide;
-                    V.win = W_NONE; V.winPick = 0; V.hkMPAt = 0; V.hkHPAt = 0; V.hkAASide = 0;
+                    VWin w = V.win; uint32_t b = V.winPick;
+                    V.win = W_NONE; V.winPick = 0;
                     if (b && !V.playing && !otherMacroBusy) {
                         if (w == W_HK) {
-                            if (aaSidePick) aaSide(aaSidePick > 0);
                             seqThunderJump(b, (b & KICK_MASK) != 0);
                         } else if (w == W_MK) {
                             seqMKBurn(b);
                         } else {
                             if (b == LP) seqSeismoFeint();
                             else if (b & PUNCH_MASK) seqSeismo(b);
-                            else if (V.szMK) seqMKSzBurn(b);
                             else seqBurn(b);
                         }
                         startSeq(now, 0, 0);
@@ -941,7 +915,7 @@ namespace {
 
         // ---- Macro 5 / 6 (Level 1, fixed on screen): any time nothing is playing, also in the air (repeats while held)
         if (lv1Rising && !V.playing && !otherMacroBusy) {
-            V.win = W_NONE; V.winPick = 0; V.hpAt = 0; V.hpFireAt = 0; V.hkMPAt = 0; V.hkHPAt = 0; V.hkAASide = 0;
+            V.win = W_NONE; V.winPick = 0; V.hpAt = 0; V.hpFireAt = 0;
             seqLevel1Screen((lv1Rising & m5) ? +1 : -1);
             armSpamFromSeq(lv1Rising & (m5 | m6), false);
             startSeq(now, 0, 0);
@@ -969,11 +943,17 @@ namespace {
         bool stHK = (r & ATTACK_MASK) == HK && !(phys & ATTACK_MASK & ~HK) && !(rel & RD);
         if (V.hpFireAt && now >= V.hpFireAt && !idle) V.hpFireAt = 0;   // something else is going on: drop the queued cancel
         if (idle) {
+            bool fwdSeismo = false;
+            bool backCrMPSeismo = false;
+            bool fromCrMP = V.crMPAt && now - V.crMPAt <= 27ULL * FRAME_US;
+            if (!burnLock && !(V.hpFireAt && now >= V.hpFireAt) && !(V.burnout && (rising & XBTN)) && (rising & PUNCH_MASK)) {
+                fwdSeismo = detectSeismoMotion(now);
+                if (!fwdSeismo && fromCrMP) backCrMPSeismo = detectSeismoMotionDir(now, B_, DB);
+            }
             if (burnLock) {
                 V.hpAt = 0; V.hpFireAt = 0;       // other button-combo macros locked; exception: st.HK 12f window
                 if (stHK) {
                     V.win = W_HK; V.winAt = now; V.winPick = 0; V.winLen = V_WIN_HK_US;
-                    V.hkMPAt = 0; V.hkHPAt = 0; V.hkAASide = 0;
                 }
             } else if (V.hpFireAt && now >= V.hpFireAt) {          // the queued HP cancel starts now
                 bool crouch = V.hpCrouch;
@@ -986,13 +966,11 @@ namespace {
                 V.suppress |= XBTN;
                 seqLevel1(); armSpamFromSeq(0, true); startSeq(now, 0, 0);
                 if (runSeq(gp, now, rel)) return true;
-            } else if ((rising & PUNCH_MASK) && (detectSeismoMotion(now) ||
-                       (V.crMPAt && now - V.crMPAt <= 27ULL * FRAME_US && detectSeismoMotionDir(now, B_, DB)))) {
+            } else if (fwdSeismo || backCrMPSeismo) {
                 // you did a seismo yourself: the punch goes out as it is and the seismo window opens
                 // after ↓ + HP: floor at ↓ + HP + 26f (smoothly drops to 0 at 26f+, burning kick always starts at 44f)
                 // after ↓ + MP (within 27f): works in both directions (flips side to match), auto-OD + 1f extra (total +2f with OD); manual OD: +1f
-                bool fromCrMP = V.crMPAt && now - V.crMPAt <= 27ULL * FRAME_US;
-                if (fromCrMP && !detectSeismoMotion(now)) aaSide(!V.facingRight);   // opposite-side cr.MP -> OD seismo flips side
+                if (backCrMPSeismo) aaSide(!V.facingRight);   // opposite-side cr.MP -> OD seismo flips side
                 uint64_t winAt = now;
                 bool fromCrHP = V.crHPAt && now < V.crHPAt + 26ULL * FRAME_US;
                 if (fromCrHP) {
@@ -1009,7 +987,7 @@ namespace {
                 V.crMPAt = 0;
                 if (isOD) winAt += FRAME_US;      // OD seismo: +1f extra wait
                 if (fromCrMP) winAt += FRAME_US;  // ↓ + MP -> OD seismo: +1f more (total +2f)
-                V.win = W_SZ; V.winAt = winAt; V.winPick = 0; V.szMK = false;
+                V.win = W_SZ; V.winAt = winAt; V.winPick = 0;
                 V.szBurnExtra = (!fromCrHP && !fromCrMP) ? (3ULL * FRAME_US) : 0;   // raw seismo > burn: 21f (18f + 3f)
                 V.hpAt = 0;
                 seismoNow = true;
@@ -1035,9 +1013,8 @@ namespace {
                 V.win = W_MK; V.winAt = now; V.winPick = 0;   // your MK goes out plain; 10f window (crouching 12f), kicks only
                 V.winLen = (rel & RD) ? V_WIN_MK_US + 2ULL * FRAME_US : V_WIN_MK_US;
             } else if (stHK) {
-                V.win = W_HK; V.winAt = now; V.winPick = 0;   // standing HK: 12f window for MP+HP (OD) or Macro 1/2 (HP)
+                V.win = W_HK; V.winAt = now; V.winPick = 0;   // standing HK: 12f window (MP=OD thunder, HP=HP thunder, MK=OD burn)
                 V.winLen = V_WIN_HK_US;
-                V.hkMPAt = 0; V.hkHPAt = 0; V.hkAASide = 0;
             }
         }
 
@@ -1129,8 +1106,8 @@ namespace {
         return r;
     }
     int sideH(bool fwd) { return (fwd == V.facingRight) ? +1 : -1; }   // screen direction of forward / back
-    uint8_t cleanStick(Gamepad* gp) {                // the stick as the game sees it (SOCD cleaned)
-        return runSOCDCleaner(Gamepad::resolveSOCDMode(gp->getOptions()), gp->state.dpad);
+    uint8_t cleanStick(Gamepad* gp) {                // gp->state.dpad is already SOCD-cleaned once in preprocess()
+        return gp->state.dpad;
     }
     // start the sequence just built and run its first poll
     bool play(Gamepad* gp, uint64_t now, uint8_t prel) { startSeq(now, 0, 0); return runSeq(gp, now, prel); }
@@ -1230,11 +1207,17 @@ namespace {
                 V.seq[V.seqLen - 1].btn = airBtn;
             }
         }
+        void resetOnSwitch(uint32_t physBtns, uint8_t cleanDpad) {
+            prevPins = 0xFFFFFFFFu;
+            prevPhys = physBtns;
+            prevAbs = cleanDpad;
+            jumpDir = 0; jumpAt = 0; airAt = 0; airBtn = 0; air = false;
+        }
         // keep playing; when an air special ends the side follows the jump (↗ -> facing right, ↖ -> facing left)
         bool run(Gamepad* gp, uint64_t now) {
             bool wasAir = air;
             if (runSeq(gp, now, prel)) return true;
-            if (wasAir && jumpDir) { V.facingRight = (jumpDir > 0); g_viperFacingRight = V.facingRight; }
+            if (wasAir && jumpDir) aaSide(jumpDir > 0);
             air = false;
             return false;
         }
@@ -1244,8 +1227,6 @@ namespace {
     uint32_t pinkGear = LP;
     bool cgrab = false, cgrabOD = false;
     uint32_t prevPinkPins = 0;
-    bool pinkHKHold = false;
-    bool pinkHoldAfter = false;
     void seqPinkGear(int side, uint8_t physRel) {   // side +1 = right version, -1 = left version
         vClear();
         if (pinkGear & KICK_MASK) {             // ↓, N, ↓ + kick (LK: OD with LK+MK while holding ↙ / ↘)
@@ -1318,21 +1299,6 @@ namespace {
             return false;
         }
         return false;
-    }
-    // ↓ ↓ (two separate presses within 12f) then HK within 7f of the second ↓
-    bool sawDownDown(uint64_t now) {
-        const uint8_t Dn = GAMEPAD_MASK_DOWN;
-        uint64_t t2 = 0, t1 = 0; uint8_t d; uint64_t t; int k = 0; bool gap = false;
-        for (; absGet(k, d, t); k++) { if (d & Dn) { t2 = t; break; } }
-        if (!t2) return false;
-        // walk back over the rest of this ↓ press, then a non-↓ gap, then the first ↓
-        for (k++; absGet(k, d, t); k++) {
-            if (!(d & Dn)) { gap = true; continue; }
-            if (gap) { t1 = t; uint8_t d2; uint64_t tt; while (absGet(k + 1, d2, tt) && (d2 & Dn)) { t1 = tt; k++; } break; }
-            t2 = t;
-        }
-        if (!t1 || !gap) return false;
-        return (t2 - t1) <= 12ULL * FRAME_US && (now - t2) <= 7ULL * FRAME_US;
     }
     bool pinkProcess(Gamepad* gp, uint64_t now, uint32_t m1, uint32_t m2, uint32_t m3, uint32_t m4,
                      uint32_t m5, uint32_t m6, bool macroBusy) {
@@ -1772,17 +1738,16 @@ namespace {
         gp->state.buttons &= ~p27HKHide;
         if (p27Firing) {
             if (now < p27End) {
-                uint32_t pinBtn = buttonMaskForAction(Storage::getInstance().getProfilePinMappings()[27].action);
                 if (p27FireDash) {
                     uint64_t el = now - p27FireStart;
                     int seg = 0;
                     while (seg < 4 && el >= p27T[seg]) seg++;
                     gp->state.dpad = (seg & 1) ? 0 : p27DashDir;
-                    gp->state.buttons = (gp->state.buttons & ~ATTACK_MASK) | pinBtn;
+                    gp->state.buttons = (gp->state.buttons & ~ATTACK_MASK) | pin27BtnMask;
                 } else {
                     if (now < p27ArrowEnd) gp->state.dpad = GAMEPAD_MASK_DOWN;
-                    else gp->state.dpad &= ~dpadMaskForAction(Storage::getInstance().getProfilePinMappings()[27].action);
-                    gp->state.buttons = (gp->state.buttons & ~(ATTACK_MASK | pinBtn)) | HK;
+                    else gp->state.dpad &= ~pin27DpadMask;
+                    gp->state.buttons = (gp->state.buttons & ~(ATTACK_MASK | pin27BtnMask)) | HK;
                 }
                 return true;
             }
@@ -1820,10 +1785,14 @@ namespace {
             chunHPAt = 0; chunHKAt = 0; chunHPFireAt = 0; chunCrMKAt = 0;
         }
         if (V.playing) {
+            if (chunHPFireAt && now >= chunHPFireAt) chunHPFireAt = 0;
             if (e.airThrowCancel(gp, now)) return false;
             if (e.run(gp, now)) return true;
         }
-        if (macroBusy) return false;
+        if (macroBusy) {
+            if (chunHPFireAt && now >= chunHPFireAt) chunHPFireAt = 0;
+            return false;
+        }
         uint32_t cr = (now < chunGuard.until) ? 0 : physRise;   // block all button cancels during the full 43f jump
         if ((cr & MK) && (ad & GAMEPAD_MASK_DOWN)) chunCrMKAt = now;   // ↓ + MK opens 12f super window for M5/M6
         if ((cr & HP) && !chunHPFireAt) {
@@ -1855,6 +1824,7 @@ namespace {
         }
         // dive: diagonal jump, then LK only within 23f = qcf toward the jump (no OD dive; LP+LK = air throw)
         if ((physRise & LK) && !(phys & LP) && e.jumped(now, 23)) {
+            chunHPFireAt = 0; chunHPAt = 0; chunHKAt = 0;
             return e.startAir(gp, now, LK, e.jumpDir);
         }
         if (!rise) return false;
@@ -1864,6 +1834,7 @@ namespace {
                 chunGear = held; V.suppress |= held;
                 return false;
             }
+            chunHPFireAt = 0; chunHPAt = 0; chunHKAt = 0;
             bool crouch = (ad & GAMEPAD_MASK_DOWN) != 0;
             bool walking = !crouch && (ad & (GAMEPAD_MASK_LEFT | GAMEPAD_MASK_RIGHT)) != 0;   // walking ← / →: N first, no OD
             vClear();
@@ -1871,12 +1842,12 @@ namespace {
             vPush(D_, 0, randomRange(F10(13), F10(24)));
             vPush(N_, 0, randomRange(F10(10), F10(20)));
             vPush(D_, crouch ? (LK | MK) : chunGear, randomRange(F10(20), F10(40)));
-            V.facingRight = (rise & m[0]) != 0;     // Macro 1 -> facing right, Macro 2 -> facing left
-            g_viperFacingRight = V.facingRight;
+            aaSide((rise & m[0]) != 0);             // Macro 1 -> facing right, Macro 2 -> facing left
             e.air = false;
             return play(gp, now, e.prel);
         }
         if (rise & (m[4] | m[5])) {
+            chunHPFireAt = 0; chunHPAt = 0; chunHKAt = 0;
             if (chunCrMKAt && now - chunCrMKAt <= 12ULL * FRAME_US) {
                 chunCrMKAt = 0;                     // within 12f of ↓+MK -> Level 1 super (same as before)
                 seqSuperFixed((rise & m[4]) ? +1 : -1, coin() ? LP : HP);
@@ -1890,6 +1861,7 @@ namespace {
         if      (rise & m[2]) seqSuperFixed(-1, coin() ? LK : HK);
         else if (rise & m[3]) seqSuperFixed(+1, coin() ? LK : HK);
         else return false;
+        chunHPFireAt = 0; chunHPAt = 0; chunHKAt = 0;
         armSpamFromSeq(rise & (m[2] | m[3]), false);
         e.air = false;
         return play(gp, now, e.prel);
@@ -2015,6 +1987,36 @@ namespace {
         return false;
     }
 
+    // O(1) update of LED globals shared with Core 1 (neopicoleds.cpp)
+    void updateLedGlobals() {
+        uint32_t gear = 0;
+        if (chunActive) gear = chunGear;
+        else if (ingridActive) gear = ingridGear;
+        else if (kimActive) gear = kimGear;
+        else if (pinkActive) gear = pinkGear;
+        else if (akiActive) gear = 0;
+        else if (sagatActive) gear = gearMask[0] ? lowestBit(gearMask[0]) : LP;
+        if (sagatActive) g_sagatGearMask = gear;
+
+        const uint32_t C_PUNCH = 0xFF5A00, C_KICK = 0x00FF00, C_OD_PUNCH = 0xFF0000, C_OD_KICK = 0x9600FF;   // orange, green, red, purple
+        g_ledGear = !gear ? 0 : (gear & PUNCH_MASK) ? C_PUNCH : C_KICK;
+        int pin = -1;
+        uint32_t color = 0;
+        if (jamieActive || ingridActive) {
+            uint32_t pm = freePin(cachedM5Pin, cachedM6Pin);
+            if (pm) pin = __builtin_ctz(pm);
+            color = ingridActive ? C_OD_PUNCH : (cammyFree == HP ? C_OD_PUNCH : C_PUNCH);
+        }
+        g_ledFreeColor = color;
+        g_ledFreePin = pin;
+        // anti-fireball button: medium orange / green, heavy yellow / blue, OD red / purple (punch / kick)
+        const uint32_t C_HEAVY_PUNCH = 0xFFDC00, C_HEAVY_KICK = 0x0000FF;
+        bool kick = jamieActive;
+        g_ledAfbColor = afbSel == 0 ? (kick ? C_OD_KICK : C_OD_PUNCH) : afbSel == 1 ? (kick ? C_KICK : C_PUNCH)
+                                    : (kick ? C_HEAVY_KICK : C_HEAVY_PUNCH);
+        g_ledAfbPin = afbOn() ? 21 : -1;
+    }
+
 }
 
 bool InputMacro::available() {
@@ -2052,27 +2054,33 @@ static void detectViperMode(MacroOptions* opts) {
 void InputMacro::mapMacroPins() {
     GpioMappingInfo* pinMappings = Storage::getInstance().getProfilePinMappings();
     macroButtonMask = 0;
+    turboPinMask = 0;
     memset(macroPinMasks, 0, sizeof(macroPinMasks));
     for (Pin_t pin = 0; pin < (Pin_t)NUM_BANK0_GPIOS; pin++) {
         GpioAction a = pinMappings[pin].action;
-        if (a == GpioAction::BUTTON_PRESS_MACRO) macroButtonMask = 1 << pin;
+        if (a == GpioAction::BUTTON_PRESS_MACRO) macroButtonMask = 1u << pin;
         else if (a >= GpioAction::BUTTON_PRESS_MACRO_1 && a <= GpioAction::BUTTON_PRESS_MACRO_6)
-            macroPinMasks[(int)a - (int)GpioAction::BUTTON_PRESS_MACRO_1] = 1 << pin;
+            macroPinMasks[(int)a - (int)GpioAction::BUTTON_PRESS_MACRO_1] = 1u << pin;
         else if (a == GpioAction::BUTTON_PRESS_TURBO) turboPinMask = 1u << pin;
     }
+    cachedM5Pin = macroPinMasks[4];
+    cachedM6Pin = macroPinMasks[5];
+    GpioAction a20 = pinMappings[20].action;
+    pin20BtnMask = (a20 == GpioAction::BUTTON_PRESS_A1) ? GAMEPAD_MASK_A1
+                 : (a20 == GpioAction::BUTTON_PRESS_A2) ? GAMEPAD_MASK_A2 : 0;
+    pin21BtnMask  = buttonMaskForAction(pinMappings[21].action);
+    pin21DpadMask = dpadMaskForAction(pinMappings[21].action);
+    pin27BtnMask  = buttonMaskForAction(pinMappings[27].action);
+    pin27DpadMask = dpadMaskForAction(pinMappings[27].action);
 }
 
 void InputMacro::setup() {
     mapMacroPins();
 
-    buildSagatOptions();
-    buildPinkOptions();
-    buildCammyOptions();
-    buildTerryOptions();
-    buildEngineOptions();
     profileIdx = P_SAGAT;               // power-up in the built-in Sagat set
     setProfileFlags();
-    inputMacroOptions = &g_sagatOpts;
+    buildProfileOptions(PROFILES[profileIdx].optsKind);
+    inputMacroOptions = &g_activeOpts;
     if (Storage::getInstance().getAddonOptions().macroOptions.macroBoardLedEnabled && isValidPin(BOARD_LED_PIN)) {
         gpio_init(BOARD_LED_PIN);
         gpio_set_dir(BOARD_LED_PIN, GPIO_OUT);
@@ -2087,8 +2095,8 @@ void InputMacro::setup() {
     rngState = (uint32_t)getMicro() ^ 0x9E3779B9u;
     if (rngState == 0) rngState = 1;
     for (int i = 0; i < MAX_MACRO_LIMIT; i++) gearMask[i] = 0;
-    gearPendingMacro = -1;
     detectViperMode(inputMacroOptions);
+    updateLedGlobals();
 
     reset();
 }
@@ -2335,16 +2343,15 @@ void InputMacro::preprocess()
 
     Gamepad * gamepad = Storage::getInstance().GetGamepad();
     uint64_t now = getMicro();
+    physClean = cleanPhysStick(gamepad->state.dpad);   // isolated physical SOCD, once per poll
     XTurboGuard xturbo{gamepad, now, (gamepad->state.buttons & XBTN) != 0};   // applied on every exit
 
     // CUSTOM: pin 20 turns all macros on/off
     {
         bool t = (gamepad->debouncedGpio & TOGGLE_PIN_MASK) != 0;
         if (t) {
-            GpioMappingInfo* pm = Storage::getInstance().getProfilePinMappings();
             // hide the button pin 20 is mapped to, so the game never sees it
-            if (pm[20].action == GpioAction::BUTTON_PRESS_A1) gamepad->state.buttons &= ~GAMEPAD_MASK_A1;
-            if (pm[20].action == GpioAction::BUTTON_PRESS_A2) gamepad->state.buttons &= ~GAMEPAD_MASK_A2;
+            gamepad->state.buttons &= ~pin20BtnMask;
         }
         bool m1 = macroPinMasks[0] && (gamepad->debouncedGpio & macroPinMasks[0]);
         if (t && !prevTogglePin) togglePinCombo = false;
@@ -2353,30 +2360,42 @@ void InputMacro::preprocess()
         if (comboNext || comboPrev) {
             // pin 20 held + Macro 1: next profile; pin 20 held + Macro 2: previous profile
             int target = (profileIdx + (comboNext ? 1 : P_COUNT - 1)) % P_COUNT;
+            uint32_t curBtns = gamepad->state.buttons;
+            bool curTurbo = turboPinMask && (gamepad->debouncedGpio & turboPinMask);
             togglePinCombo = true;
             reset();
             viperReset();
-            gearPendingMacro = -1;
             spamReset();
             profileIdx = target;
             setProfileFlags();
-            eKim.air = false; eKim.jumpAt = 0; kimGear = HP;
-            eChun.air = false; eChun.jumpAt = 0; chunGear = MK; chunHPAt = 0; chunHPFireAt = 0; chunHKAt = 0; chunCrMKAt = 0;
-            akiHKAt = 0; ingridGear = LK;
-            eCammy.air = false; eCammy.jumpAt = 0; cammyFree = LP; freeOwnedPins = 0; afbSel = 1; afbPrev = false; afbRise = false;
-            eMai.air = false; eMai.jumpAt = 0;
-            lilySpd = false; lilyOD = false;
-            lukeHoldBtn = 0; lukeSuppress = 0; lukeTaken = false;
+            eKim.resetOnSwitch(curBtns, physClean); kimGear = HP; kimPunchGear = false;
+            eChun.resetOnSwitch(curBtns, physClean); chunGear = MK; chunHPAt = 0; chunHPFireAt = 0; chunHKAt = 0; chunCrMKAt = 0;
+            eAki.resetOnSwitch(curBtns, physClean); akiHKAt = 0; ingridGear = LK;
+            eCammy.resetOnSwitch(curBtns, physClean); cammyFree = LP; freeOwnedPins = 0; afbSel = 1; afbPrev = false; afbRise = false;
+            eMai.resetOnSwitch(curBtns, physClean);
+            eLily.resetOnSwitch(curBtns, physClean); lilySpd = false; lilyOD = false;
+            prevPinkPins = 0xFFFFFFFFu; prevPinkPhys = curBtns; prevAbs = physClean; ahHead = 0; ahCount = 0;
+            prevLukePhys = curBtns; lukeHoldBtn = 0; lukeSuppress = 0; lukeTaken = false;
+            V.prevButtons = curBtns; V.prevRel = toRel(physClean); V.prevClean = physClean; V.hHead = 0; V.hCount = 0;
+            V.prevBurn = curTurbo; prevTurbo = curTurbo; prevSagatX = (curBtns & XBTN) != 0;
+            cqfStage = 0; cqfFwdAt = 0; cqfDiagAt = 0; cqfPrev = physClean;
+            xTurboPrev = false; gearSwallow = 0;
+            p27At = 0; p27Armed = false; p27Firing = false; p27HKHide = 0; p27SelBtn = 0; p27SelAt = 0;
             g_sagatBurnout = false;
             chunGuard = JumpGuard(); lvl3Until = 0; manonHPAt = 0; alexStance = false;
-            cgrab = false; pinkHKHold = false; pinkHoldAfter = false;
+            cgrab = false;
             for (int i = 0; i < MAX_MACRO_LIMIT; i++) gearMask[i] = 0;
             if (cammyActive || maiActive || alexActive) { gearMask[0] = LK; gearMask[1] = LK; }   // Cammy / Mai / Alex DP gear starts on LK
             if (lilyActive)  { gearMask[0] = MP; gearMask[1] = MP; }   // Lily DP gear starts on MP
-            inputMacroOptions = PROFILES[profileIdx].opts ? PROFILES[profileIdx].opts
-                              : &Storage::getInstance().getAddonOptions().macroOptions;
+            if (PROFILES[profileIdx].optsKind == OPT_STORED) {
+                inputMacroOptions = &Storage::getInstance().getAddonOptions().macroOptions;
+            } else {
+                buildProfileOptions(PROFILES[profileIdx].optsKind);
+                inputMacroOptions = &g_activeOpts;
+            }
             macrosOn = true;
             detectViperMode(inputMacroOptions);
+            updateLedGlobals();
             prevMacroInputPressed = true;    // the Macro 1 / Macro 2 press used for the switch never fires
             V.prevQcbPins = 0xFFFFFFFFu; V.prevLv1Pins = 0xFFFFFFFFu;   // nor counts as a qcb / Level 1 press
         }
@@ -2384,8 +2403,7 @@ void InputMacro::preprocess()
         prevComboMacro2 = m2;
 
         if (!t && prevTogglePin && !togglePinCombo && (sagatActive || viperMode)) {
-            V.facingRight = !V.facingRight;          // pin 20 alone = side switch (all profiles including Viper)
-            g_viperFacingRight = V.facingRight;
+            aaSide(!V.facingRight);                  // pin 20 alone = side switch (all profiles including Viper)
         }
         prevTogglePin = t;
         if (t) { prevMacroInputPressed = true; return; }   // holding pin 20: no macros
@@ -2393,21 +2411,26 @@ void InputMacro::preprocess()
     }
 
     // CUSTOM: pin 27 + HK rule (all profiles)
-    if (pin27Process(gamepad, now)) {
-        prevMacroInputPressed = true;
-        return;
+    {
+        bool wasFiring = p27Firing;
+        if (pin27Process(gamepad, now)) {
+            if (!wasFiring) { reset(); V.playing = false; spamReset(); }
+            prevMacroInputPressed = true;
+            return;
+        }
     }
+
+    // Apply isolated physical SOCD once so all engines and Gamepad::process() see clean physical input
+    gamepad->state.dpad = physClean;
 
     // CUSTOM: all profiles: a ↘/↙ slip right after your qcf/qcb forward is sent as the forward
     // CUSTOM: auto side (all profiles): ↙ held 10f = you are on the left (facing right), ↘ held 10f = facing left
     {
-        uint8_t sd = runSOCDCleaner(Gamepad::resolveSOCDMode(gamepad->getOptions()), gamepad->state.dpad);
-        int dg = (sd == (GAMEPAD_MASK_DOWN | GAMEPAD_MASK_LEFT)) ? +1 : (sd == (GAMEPAD_MASK_DOWN | GAMEPAD_MASK_RIGHT)) ? -1 : 0;
+        int dg = (physClean == (GAMEPAD_MASK_DOWN | GAMEPAD_MASK_LEFT)) ? +1 : (physClean == (GAMEPAD_MASK_DOWN | GAMEPAD_MASK_RIGHT)) ? -1 : 0;
         if (dg != sideDiag) { sideDiag = dg; sideDiagAt = now; }
         if (dg && now - sideDiagAt >= 10ULL * FRAME_US && !V.playing && V.win == W_NONE && !isMacroRunning &&
                 V.facingRight != (dg > 0)) {
-            V.facingRight = (dg > 0);
-            g_viperFacingRight = V.facingRight;
+            aaSide(dg > 0);
         }
     }
     // CUSTOM: anti-fireball button (pin 21) in Manon / Cammy / Jamie: read its press, hide what it is mapped to
@@ -2416,9 +2439,8 @@ void InputMacro::preprocess()
         bool p = (gamepad->debouncedGpio & AFB_PIN_MASK) != 0;
         afbRise = p && !afbPrev;
         afbPrev = p;
-        GpioAction a = Storage::getInstance().getProfilePinMappings()[21].action;
-        gamepad->state.buttons &= ~buttonMaskForAction(a);
-        gamepad->state.dpad &= ~dpadMaskForAction(a);
+        gamepad->state.buttons &= ~pin21BtnMask;
+        gamepad->state.dpad &= ~pin21DpadMask;
     } else {
         afbPrev = false;
     }
@@ -2507,28 +2529,6 @@ void InputMacro::preprocess()
 
     // CUSTOM: gear selection (attack held, then G macro = instant gear)
     uint32_t attackHeld = gamepad->state.buttons & ATTACK_MASK;
-    Mask_t allPins = gamepad->debouncedGpio;
-
-    if (gearPendingMacro >= 0) {
-        bool pinHeld = (allPins & macroPinMasks[gearPendingMacro]) != 0;
-        if (!pinHeld && attackHeld == 0) {
-            // Both released: leave gear mode, continue normally
-            gearPendingMacro = -1;
-            prevMacroInputPressed = (pressedMacro != -1);
-        } else {
-            // Changed or released one of them: cancel the timer
-            if (!pinHeld || attackHeld != gearPendingMask) {
-                gearArmed = false;
-            }
-            if (gearArmed && (now - gearPendingStart) >= GEAR_HOLD_US) {
-                gearMask[gearPendingMacro] = gearPendingMask;
-                gearArmed = false;
-            }
-            gamepad->state.buttons &= ~ATTACK_MASK; // attack never reaches the game
-            prevMacroInputPressed = (pressedMacro != -1);
-            return;                                  // macro does not fire
-        }
-    }
 
     if (!isMacroRunning && pressedMacro >= 0 && !prevMacroInputPressed && attackHeld &&
             isGearMacro(inputMacroOptions->macroList[pressedMacro]) &&
@@ -2541,6 +2541,7 @@ void InputMacro::preprocess()
         if (gearOk) {
             for (int i = 0; i < MAX_MACRO_LIMIT; i++)
                 if (isGearMacro(inputMacroOptions->macroList[i])) gearMask[i] = attackHeld;
+            updateLedGlobals();
         }
         gearSwallow = attackHeld;               // keep that attack away from the game until released
         gamepad->state.buttons &= ~ATTACK_MASK;
@@ -2548,46 +2549,7 @@ void InputMacro::preprocess()
         return;
     }
 
-    // CUSTOM: tell the LEDs which button the gear is on (Sagat / pink mode)
-    if (chunActive) {
-        g_sagatGearMask = chunGear;
-    } else if (ingridActive) {
-        g_sagatGearMask = ingridGear;
-    } else if (kimActive) {
-        g_sagatGearMask = kimGear;
-    } else if (pinkActive) {
-        g_sagatGearMask = pinkGear;
-    } else if (sagatActive) {
-        uint32_t gm = 0;
-        for (int i = 0; i < MAX_MACRO_LIMIT && !gm; i++) {
-            const Macro& mc = PROFILES[profileIdx].opts->macroList[i];
-            if (!mc.enabled || !isGearMacro(mc)) continue;
-            if (gearMask[i]) gm = gearMask[i];
-            else for (int k = 0; k < (int)mc.macroInputs_count; k++) gm |= mc.macroInputs[k].buttonMask & ATTACK_MASK;
-        }
-        g_sagatGearMask = lowestBit(gm);
-    }
-    // CUSTOM: LED colours by move type: gear buttons by the gear on them, the free button by its stored move
-    {
-        const uint32_t C_PUNCH = 0xFF5A00, C_KICK = 0x00FF00, C_OD_PUNCH = 0xFF0000, C_OD_KICK = 0x9600FF;   // orange, green, red, purple
-        uint32_t gear = sagatActive ? (uint32_t)g_sagatGearMask : 0;
-        g_ledGear = !gear ? 0 : (gear & PUNCH_MASK) ? C_PUNCH : C_KICK;
-        int pin = -1;
-        uint32_t color = 0;
-        if (jamieActive || ingridActive) {
-            uint32_t pm = freePin(macroPinMasks[4], macroPinMasks[5]);
-            if (pm) pin = __builtin_ctz(pm);
-            color = ingridActive ? C_OD_PUNCH : (cammyFree == HP ? C_OD_PUNCH : C_PUNCH);
-        }
-        g_ledFreeColor = color;
-        g_ledFreePin = pin;
-        // anti-fireball button: medium orange / green, heavy yellow / blue, OD red / purple (punch / kick)
-        const uint32_t C_HEAVY_PUNCH = 0xFFDC00, C_HEAVY_KICK = 0x0000FF;
-        bool kick = jamieActive;
-        g_ledAfbColor = afbSel == 0 ? (kick ? C_OD_KICK : C_OD_PUNCH) : afbSel == 1 ? (kick ? C_KICK : C_PUNCH)
-                                    : (kick ? C_HEAVY_KICK : C_HEAVY_PUNCH);
-        g_ledAfbPin = afbOn() ? 21 : -1;
-    }
+    updateLedGlobals();
 
     checkMacroAction();
     runCurrentMacro();

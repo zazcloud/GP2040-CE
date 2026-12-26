@@ -48,9 +48,14 @@ static RGB rainbowColor(int hue) {
          : seg == 3 ? RGB(0, 255 - f, 255) : seg == 4 ? RGB(f, 0, 255) : RGB(255, 0, 255 - f);
 }
 
-static int physLedForMask(uint32_t mask) {
+static int8_t maskLedCache[16];
+static uint32_t maskLedProfile = 0xFFFFFFFFu;
+
+static void rebuildMaskLedCache(uint32_t prof) {
+    for (int i = 0; i < 16; i++) maskLedCache[i] = -1;
     GpioMappingInfo* pm = Storage::getInstance().getProfilePinMappings();
     for (int pin = 0; pin < 30; pin++) {
+        if (pinLed[pin] < 0) continue;
         uint32_t m = 0;
         switch (pm[pin].action) {
             case GpioAction::BUTTON_PRESS_B1: m = GAMEPAD_MASK_B1; break;
@@ -67,9 +72,20 @@ static int physLedForMask(uint32_t mask) {
             case GpioAction::BUTTON_PRESS_R3: m = GAMEPAD_MASK_R3; break;
             default: break;
         }
-        if (m && m == mask && pinLed[pin] >= 0) return pinLed[pin];
+        if (m) {
+            int bit = __builtin_ctz(m);
+            if (bit < 16 && maskLedCache[bit] < 0) maskLedCache[bit] = pinLed[pin];
+        }
     }
-    return -1;
+    maskLedProfile = prof;
+}
+
+static int physLedForMask(uint32_t mask) {
+    if (!mask || (mask & (mask - 1))) return -1;
+    uint32_t prof = Storage::getInstance().getGamepadOptions().profileNumber;
+    if (prof != maskLedProfile) rebuildMaskLedCache(prof);
+    int bit = __builtin_ctz(mask);
+    return (bit < 16) ? maskLedCache[bit] : -1;
 }
 
 
@@ -375,6 +391,7 @@ void NeoPicoLEDAddon::setup() {
 	remainderOfButtonLedsCount = (ledOptions.caseRGBCount) % (buttonLedCount);
 
     alLinkageStartIndex = ledOptions.caseRGBIndex;
+    maskLedProfile = 0xFFFFFFFFu;
 }
 
 void NeoPicoLEDAddon::ambientLightCustom() {
@@ -603,22 +620,7 @@ void NeoPicoLEDAddon::process() {
     }
 
     uint32_t buttonState = gamepad->state.dpad << 16 | gamepad->state.buttons;
-    vector<Pixel> pressed;
-    for (auto row : matrix.pixels)
-    {
-        for (auto pixel : row)
-        {
-            if (buttonState & pixel.mask)
-                pressed.push_back(pixel);
-        }
-    }
-    if (pressed.size() > 0)
-        as.HandlePressed(pressed);
-    else
-        as.ClearPressed();
-
-	// Animation Station calls Effect
-    as.Animate();
+    bool customFullLeds = g_sagatMode && !g_viperActive;
 
     if (ledOptions.turnOffWhenSuspended && get_usb_suspended()) {
         as.DimBrightnessTo0();
@@ -626,8 +628,30 @@ void NeoPicoLEDAddon::process() {
         as.SetBrightness(as.GetBrightness());
     }
 
-	// Copy Animation Station to NeoPico w/ Brightness Modification
-    as.ApplyBrightness(&frame[0]);
+    if (!customFullLeds) {
+        vector<Pixel> pressed;
+        for (const auto &row : matrix.pixels)
+        {
+            for (const auto &pixel : row)
+            {
+                if (buttonState & pixel.mask)
+                    pressed.push_back(pixel);
+            }
+        }
+        if (pressed.size() > 0)
+            as.HandlePressed(pressed);
+        else
+            as.ClearPressed();
+
+        // Animation Station calls Effect
+        as.Animate();
+
+        // Copy Animation Station to NeoPico w/ Brightness Modification
+        as.ApplyBrightness(&frame[0]);
+    } else {
+        int clearCount = ledCount < 100 ? ledCount : 100;
+        for (int i = 0; i < clearCount; i++) frame[i] = 0;
+    }
 
     // CUSTOM: Viper mode colors - green (red in burnout), side arrow + pressed = white
     if (g_viperActive) {
@@ -732,10 +756,12 @@ void NeoPicoLEDAddon::process() {
 	if ( ledOptions.caseRGBIndex >= 0 &&
 		ledOptions.caseRGBCount > 0 ) {
 		ambientHotkeys(gamepad);
-		if ( ledOptions.caseRGBType == CASE_RGB_TYPE_AMBIENT ) {
-			this->ambientLightCustom();
-		} else if ( ledOptions.caseRGBType == CASE_RGB_TYPE_LINKED ) {
-			this->ambientLightLinkage(); //Custom mode
+		if (!customFullLeds) {
+			if ( ledOptions.caseRGBType == CASE_RGB_TYPE_AMBIENT ) {
+				this->ambientLightCustom();
+			} else if ( ledOptions.caseRGBType == CASE_RGB_TYPE_LINKED ) {
+				this->ambientLightLinkage(); //Custom mode
+			}
 		}
 	}
 

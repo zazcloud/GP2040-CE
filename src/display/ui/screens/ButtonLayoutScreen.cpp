@@ -83,6 +83,7 @@ void ButtonLayoutScreen::init() {
     showMacroMode = Storage::getInstance().getDisplayOptions().macroMode;
     showProfileMode = Storage::getInstance().getDisplayOptions().profileMode;
 
+    lastDrawnPic = -2;
     getRenderer()->clearScreen();
 }
 
@@ -96,6 +97,10 @@ void ButtonLayoutScreen::shutdown() {
 
 int8_t ButtonLayoutScreen::update() {
     bool configMode = DriverManager::getInstance().isConfigMode();
+    // CUSTOM: static profile picture screen skips unused header/history string work
+    if (!configMode && g_profilePic >= 0) {
+        return -1;
+    }
     uint8_t profileNumber = getGamepad()->getOptions().profileNumber;
     
     // Check if we've updated button layouts while in config mode
@@ -260,6 +265,23 @@ void ButtonLayoutScreen::generateHeader() {
     }
 
     trim(statusBar);
+}
+
+void ButtonLayoutScreen::draw() {
+    // CUSTOM: only redraw and push to OLED over I2C when g_profilePic actually changes
+    if (!DriverManager::getInstance().isConfigMode() && g_profilePic >= 0) {
+        int picId = g_profilePic;
+        if (picId == lastDrawnPic) return;
+        const uint8_t* pic = profilePicture(picId);
+        if (!pic) pic = (const uint8_t*)Storage::getInstance().getDisplayOptions().splashImage.bytes;
+        getRenderer()->clearScreen();
+        getRenderer()->drawSprite((uint8_t*)pic, 128, 64, 16, 0, 0, 1);
+        getRenderer()->render();
+        lastDrawnPic = picId;
+        return;
+    }
+    lastDrawnPic = -2;
+    GPScreen::draw();
 }
 
 void ButtonLayoutScreen::drawScreen() {

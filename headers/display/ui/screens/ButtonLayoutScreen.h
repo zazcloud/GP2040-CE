@@ -111,6 +111,7 @@ class ButtonLayoutScreen : public GPScreen {
         ButtonLayoutScreen(GPGFX* renderer) { setRenderer(renderer); }
         virtual ~ButtonLayoutScreen(){}
         virtual int8_t update();
+        virtual void draw() override;
         virtual void init();
         virtual void shutdown();
 
@@ -182,6 +183,7 @@ class ButtonLayoutScreen : public GPScreen {
         bool showSocdMode = true;
         bool showMacroMode = true;
         bool showProfileMode = false;
+        int lastDrawnPic = -2;
         void trim(std::string &s);
 
         uint16_t map(uint16_t x, uint16_t in_min, uint16_t in_max, uint16_t out_min, uint16_t out_max);

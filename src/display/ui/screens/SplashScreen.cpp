@@ -10,10 +10,27 @@ void SplashScreen::init() {
     getRenderer()->clearScreen();
     splashStartTime = getMillis();
     configMode = DriverManager::getInstance().isConfigMode();
+    lastDrawnPic = -2;
 }
 
 void SplashScreen::shutdown() {
     clearElements();
+}
+
+void SplashScreen::draw() {
+    if (!configMode && getDisplayOptions().splashMode != static_cast<SplashMode>(SPLASH_MODE_NONE)) {
+        int picId = g_profilePic;
+        if (picId == lastDrawnPic) return;
+        const uint8_t* pic = profilePicture(picId);
+        getRenderer()->clearScreen();
+        if (pic) getRenderer()->drawSprite((uint8_t*)pic, 128, 64, 16, 0, 0, 1);
+        else getRenderer()->drawSprite((uint8_t*)getDisplayOptions().splashImage.bytes, 128, 64, 16, 0, 0, 1);
+        getRenderer()->render();
+        lastDrawnPic = picId;
+        return;
+    }
+    lastDrawnPic = -2;
+    GPScreen::draw();
 }
 
 void SplashScreen::drawScreen() {

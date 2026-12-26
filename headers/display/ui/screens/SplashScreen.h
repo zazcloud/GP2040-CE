@@ -9,6 +9,7 @@ class SplashScreen : public GPScreen {
         SplashScreen(GPGFX* renderer) { setRenderer(renderer); }
         virtual ~SplashScreen(){}
         virtual int8_t update();
+        virtual void draw() override;
         virtual void init();
         virtual void shutdown();
     protected:
@@ -16,6 +17,7 @@ class SplashScreen : public GPScreen {
         uint16_t prevButtonState = 0;
         uint32_t splashStartTime = 0;
         bool configMode;
+        int lastDrawnPic = -2;
 };
 
 #endif
